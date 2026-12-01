@@ -191,7 +191,15 @@ def to_findings(scan_results: list[dict], ecosystem: str = "PyPI") -> list[dict]
                 "title": _title_for(f, name, version),
                 "description": f.get("detail", ""),
                 "location": _location_for(name, version, ecosystem),
+                # --- native fields (schema permits additionalProperties) ---
+                "package": name,
+                "version": version,
+                "ecosystem": ecosystem,
             }
+            if f.get("type") == "CVE" or f.get("id"):
+                envelope_finding["cve"] = f.get("id")
+            if f.get("fixed"):
+                envelope_finding["fixed"] = f["fixed"]
             if _is_non_scored(f):
                 envelope_finding["non_scored"] = True
             out.append(envelope_finding)
