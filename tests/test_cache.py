@@ -244,3 +244,51 @@ def test_vs04_nested_malformed_metadata_guarded_at_consumers():
     assert sbom._license_from_registry({"info": "nope"}, "PyPI", "1.0") is None
     assert sbom._license_from_registry({"versions": "nope"}, "npm", "1.0") is None
     assert scan._extract_cve_findings([{"aliases": 5, "id": "X"}])[0]["type"] == "CVE"
+
+
+# ---------------------------------------------------------------- license fields (VS-I6)
+
+def test_vs_i6_npm_heterogeneous_license_fields_are_usable(tmp_path):
+    """Old npm packages carry license as an object, or a list via `licenses`."""
+    cache_dir = tmp_path / "cache"
+    write_cache(cache_dir, "npm", {
+        "old-pkg@1.0": make_entry("old-pkg", "1.0", registry_meta={
+            "versions": {"1.0": {
+                "license": {"type": "MIT", "url": "https://example.invalid"},
+                "licenses": [{"type": "MIT"}, "Apache-2.0"],
+            }},
+        }),
+    })
+    entry, reason = cache.lookup("old-pkg", "1.0", ecosystem="npm", cache_dir=cache_dir)
+    assert reason is None and entry is not None
+
+
+def test_vs_i6_npm_invalid_license_type_fails_closed(tmp_path):
+    cache_dir = tmp_path / "cache"
+    write_cache(cache_dir, "npm", {
+        "bad-pkg@1.0": make_entry("bad-pkg", "1.0", registry_meta={
+            "versions": {"1.0": {"license": 42}},
+        }),
+    })
+    entry, reason = cache.lookup("bad-pkg", "1.0", ecosystem="npm", cache_dir=cache_dir)
+    assert entry is None and "license" in reason
+
+
+def test_vs_i6_pypi_non_string_license_fails_closed(tmp_path):
+    cache_dir = tmp_path / "cache"
+    write_cache(cache_dir, "PyPI", {
+        "requests@2.31.0": make_entry(registry_meta={"info": {"license": 42}}),
+    })
+    entry, reason = cache.lookup("requests", "2.31.0", cache_dir=cache_dir)
+    assert entry is None and "license" in reason
+
+
+def test_vs_i6_rust_non_string_license_fails_closed(tmp_path):
+    cache_dir = tmp_path / "cache"
+    write_cache(cache_dir, "rust", {
+        "serde@1.0.0": make_entry("serde", "1.0.0", registry_meta={
+            "versions": [{"num": "1.0.0", "license": ["MIT"]}],
+        }),
+    })
+    entry, reason = cache.lookup("serde", "1.0.0", ecosystem="rust", cache_dir=cache_dir)
+    assert entry is None and "license" in reason

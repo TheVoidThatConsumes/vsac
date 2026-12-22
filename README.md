@@ -4,14 +4,16 @@ Dependency risk scanner for the [Gossamer Suite](https://github.com/TheVoidThatC
 
 > **Status: early / 0.x.** VSac's local-scan tier (CVE scanning +
 > slopsquatting detection), SBOM export, the first digest-tier signals
-> (CISA KEV + EPSS enrichment), and the digest-tier consumer for signed
-> threat-feed snapshots (`--digest`) are implemented and covered by a
-> pytest suite (with CI). The threat feed itself is a separate track
+> (CISA KEV + EPSS enrichment), the digest-tier consumer for signed
+> threat-feed snapshots (`--digest`), and license compliance
+> (`vsac licenses`) are implemented and covered by a pytest suite (with
+> CI). The threat feed itself is a separate track
 > (`gossamer-threat-feed`), not part of this repo. **OSSF Malicious
-> Packages correlation, composite risk scoring/`--explain-score`, and
-> license-compliance checking are not yet implemented.** See
+> Packages correlation and composite risk scoring/`--explain-score` are
+> not yet implemented.** See
 > [Roadmap](#roadmap) before depending on this for anything beyond
-> CVE/slopsquat scanning, enrichment, snapshot matching, and SBOM export.
+> CVE/slopsquat scanning, enrichment, snapshot matching, SBOM export, and
+> license checking.
 
 ## What it does today
 
@@ -35,6 +37,12 @@ Dependency risk scanner for the [Gossamer Suite](https://github.com/TheVoidThatC
   as JSON on stdout. **Never makes a network call**: license fields are
   best-effort enrichment from the refresh cache only, so a BOM works even
   before `refresh` has run.
+- `vsac licenses <target> [--project-license SPDX] [--allow SPDX,...]
+  [--deny SPDX,...] [--json] [--gate SEVERITY]` — license-compliance check
+  over the same offline cache: normalizes every dependency's declared
+  license and compares it with the project's own (detected from
+  pyproject.toml/package.json/README, or given explicitly). **Never makes
+  a network call.**
 - `vsac --version` / `python -m vsac` work from a checkout as well as an
   installed wheel.
 
@@ -74,6 +82,13 @@ Findings cover:
   cache entries, unpinned dependencies OSV cannot assess, and packages
   missing from the cache. Missing KEV/EPSS data is *not* one of these:
   it is optional enrichment, so it never produces a coverage gap
+- **License compliance** (`vsac licenses`) — each dependency's declared
+  license normalized to SPDX-ish ids and classified against the project
+  license: `license-conflict` MEDIUM for an incompatible copyleft or
+  explicitly denied license, LOW for a review (weak copyleft such as LGPL,
+  or MPL/EPL when not on the allowlist, an unlisted license, or copyleft
+  under an Unknown project license), and an INFO `lookup-error` when
+  metadata is missing or unusable (never assumed permissive)
 
 ## Install
 
@@ -94,6 +109,9 @@ vsac scan . --digest threat-feed-snapshot.json --allowed-signers allowed_signers
 vsac sbom .                          # CycloneDX 1.7 JSON on stdout
 vsac sbom . --reachability           # annotate components with import reachability
 vsac sbom requirements.txt --format spdx   # or SPDX 2.3 JSON
+vsac licenses .                      # license compliance from the cache
+vsac licenses . --project-license MIT --deny GPL-3.0-only --gate MEDIUM
+vsac licenses . --allow MPL-2.0 --json
 
 # Or point at a specific file:
 vsac refresh requirements.txt
@@ -135,7 +153,10 @@ fake clean result.
 
 `vsac refresh`: `0` success, `1` any fetch failure, `2` usage/parse error.
 `vsac sbom`: `0` success, `2` manifest/usage error (its stdout is the BOM,
-not a finding envelope). See `DECISIONS.md` for the full rationale.
+not a finding envelope).
+`vsac licenses`: the same convention as `vsac scan` (`0` clean under
+`--gate`, `1` for a non-scored finding or a scored finding at/above the
+gate, `2` usage/parse error). See `DECISIONS.md` for the full rationale.
 
 ## Digest-tier snapshot (`--digest`)
 
@@ -198,6 +219,58 @@ The snapshot format is provisional and owned by the threat-feed track
   a findings envelope, and CycloneDX and SPDX 2.3 have no common
   vulnerability channel (see `DECISIONS.md` §19).
 
+## License compliance (`vsac licenses`)
+
+`vsac licenses <target>` checks the licenses of your dependencies against
+your project's own license, entirely offline from the `vsac refresh` cache
+(same cache, same validation, no network calls).
+
+- **Normalization.** Each dependency's declared license comes from cached
+  registry metadata: PyPI `info.license` / `license_expression` plus
+  `License ::` Trove classifiers, npm `license`/`licenses` (string, legacy
+  object, or list), crates.io per-version `license`. Values are folded to
+  SPDX-ish ids; real SPDX expressions (`MIT OR Apache-2.0`, `AND`, `WITH`
+  exceptions, parentheses) are parsed, and word forms like
+  `GPL-3.0 or later` fold to `GPL-3.0-or-later`; a version-less
+  `GPL or later` stays the family id `GPL` (never a guess at 3.0).
+  Several independent declarations become `Multiple (...)`, treated as
+  AND (comply with all), never as an assumed choice. In a non-expression
+  list, `/` and `|` mean OR, `,` and `;` mean AND. Missing, empty or
+  unreadable metadata is `Unknown` — never assumed permissive; an
+  unparseable operand is kept as `Unknown` rather than dropped, and
+  hitting a metadata bound forces a conservative Unknown instead of
+  discarding the tail.
+- **Classification.** Permissive ids on the allowlist (MIT, Apache-2.0,
+  BSD-2/3-Clause, ISC, 0BSD, PSF-2.0, MPL-2.0) are allowed. Strong
+  copyleft (GPL/AGPL/SSPL) against a non-copyleft project license is a
+  conflict; weak copyleft (LGPL always, and MPL/EPL/CDDL when not on the
+  allowlist) is a review, not a conflict; a copyleft dependency under an
+  Unknown project license is a review, not a hard conflict. An `OR` is
+  satisfied by any allowed branch; an `AND` is as bad as its worst branch.
+- **Project license.** Detected from `pyproject.toml` (`license` string,
+  `{text = ...}` table, classifiers), then `package.json`, then a README
+  license section. `--project-license SPDX` overrides it; the default is
+  `Unknown`.
+- **Allow/deny.** `--allow` extends the default allowlist; `--deny` wins
+  over it. Entries are exact SPDX ids, except family roots (GPL, AGPL,
+  LGPL, BSD, MPL, EPL, SSPL, CDDL, CPL, Apache), which match their whole
+  family: `--deny GPL` denies `GPL-3.0-only`, `--deny BSD` covers both BSD
+  clauses, while `--deny MIT` does not cover `MIT-0`. The same rule applies
+  to `--allow`.
+- **Version matching.** npm and crates.io metadata is matched to the exact
+  requested version. A missing version is `Unknown` — another version's
+  (or npm's top-level/latest) license is never borrowed for it.
+- **Known limitation.** PyPI's JSON API is per-project, and its `info`
+  block describes the latest release, so a pinned PyPI dependency's cached
+  license may belong to a newer version. It is reported as advisory data,
+  not per-version proof; npm and crates.io do carry per-version licenses.
+- **Findings and exit codes.** Conflicts are MEDIUM `license-conflict`,
+  reviews LOW `license-conflict`, unknown metadata INFO `lookup-error`.
+  The findings are scored, so the default `--gate HIGH` reports but does
+  not fail; `--gate MEDIUM`/`--gate INFO` makes them block. A package
+  missing from the cache is a non-scored `coverage-gap` (fail closed),
+  exactly like `scan`.
+
 ## Design: network isolation
 
 `vsac scan` never makes a live network call, full stop — not even to
@@ -236,7 +309,7 @@ Per the Gossamer Suite's design ledger, in order:
    the feed itself is the separate `gossamer-threat-feed` track); OSSF
    Malicious Packages correlation, composite risk scoring,
    `--explain-score` still pending
-5. License compliance (advisory-only)
+5. ~~License compliance (advisory-only)~~ done (`vsac licenses`)
 
 ## Credit
 

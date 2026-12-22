@@ -1,5 +1,6 @@
 """
-vsac/cli.py — CLI wiring for `vsac refresh`, `vsac scan`, and `vsac sbom`.
+vsac/cli.py — CLI wiring for `vsac refresh`, `vsac scan`, `vsac sbom`, and
+`vsac licenses`.
 
 Ties together the layer split: refresh.py (network, cache-writer) ->
 scan.py (pure cache-eval) -> schema.py (envelope translation) -> stdout
@@ -8,6 +9,12 @@ argument parsing, ecosystem/package-file detection, and output/exit
 plumbing. reachability.py (offline source-import heuristic) is applied
 here, after cache evaluation, as an annotation on known-vulnerability
 findings -- it never adds or re-scores a finding.
+
+licenses.py is the fourth offline evaluator: `vsac licenses` reads cached
+registry metadata and compares each dependency's declared license with the
+project's own. It shares scan's exit-code convention (_finish_report), so
+`--gate` and the non-scored fail-closed rule mean exactly the same thing
+for both commands.
 
 Exit codes (checked in this order):
   2 - usage/parse error (bad file, bad args) - argparse/parsers raise
@@ -20,7 +27,8 @@ Exit codes (checked in this order):
 `vsac scan` never touches the network -- this file does not import
 `refresh` inside the scan path, only inside the refresh path, so an
 accidental network call from `scan` isn't just a style violation, it's
-structurally absent from the code that runs.
+structurally absent from the code that runs. `vsac licenses` is equally
+offline.
 
 `vsac refresh` exits 1 when any OSV/registry fetch failed (the cache still
 records the failure; the next scan surfaces it). `vsac sbom` exits 0 on
@@ -35,7 +43,7 @@ import sys
 from pathlib import Path
 from typing import Optional
 
-from . import cache, digest, parsers, reachability, sbom, scan, schema
+from . import cache, digest, licenses, parsers, reachability, sbom, scan, schema
 from ._version import __version__
 
 # The manifest files recognised per ecosystem, in preference order. Used by
@@ -349,12 +357,22 @@ def cmd_scan(args: argparse.Namespace) -> int:
         print(f"[!] No packages found in {args.target}", file=sys.stderr)
         return 2
 
+    return _finish_report(results, args)
+
+
+def _finish_report(results: list[dict], args: argparse.Namespace,
+                   heading: str = "vsac scan", notes: Optional[list[str]] = None) -> int:
+    """
+    Shared output + exit policy for the finding-report commands (scan,
+    licenses): build the envelope, print it, and apply the gate. Non-scored
+    findings always exit 1 regardless of --gate (DECISIONS.md §7).
+    """
     report = schema.build_report(results, repo=str(Path(args.target).resolve()))
 
     if args.json:
         print(json.dumps(report, indent=2))
     else:
-        _print_human(report)
+        _print_human(report, heading=heading, notes=notes)
 
     coverage_gap = scan.has_coverage_gap(results)
     non_scored = any(f.get("non_scored") for f in report["findings"])
@@ -441,6 +459,70 @@ def cmd_sbom(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_licenses(args: argparse.Namespace) -> int:
+    """
+    License-compliance check over the dependency manifest, entirely offline:
+    every declared license comes from the registry metadata already in the
+    refresh cache (licenses.py). Emits the same finding envelope as scan and
+    follows the same --gate/exit-code convention (DECISIONS.md §7).
+    """
+    try:
+        targets, declined = _detect_targets(args.target, args.ecosystem,
+                                            resolve_installed=True)
+    except parsers.ParseError as e:
+        print(f"[!] {e}", file=sys.stderr)
+        return 2
+
+    if not targets and not declined:
+        print(f"[!] No packages found in {args.target}", file=sys.stderr)
+        return 2
+
+    if args.project_license is not None:
+        project = licenses.project_license(args.project_license, source="--project-license")
+    else:
+        project = licenses.detect_project_license(_project_root(args.target))
+
+    allow = frozenset(set(licenses.DEFAULT_ALLOW) | set(licenses.parse_spdx_list(args.allow)))
+    deny = frozenset(licenses.parse_spdx_list(args.deny))
+    cache_dir = Path(args.cache_dir) if args.cache_dir else cache.DEFAULT_CACHE_DIR
+
+    results: list[dict] = []
+    for t in targets:
+        for note in t.get("notes", []):
+            results.append({
+                "name": Path(t["source"]).name or t["source"],
+                "version": None,
+                "ecosystem": t["ecosystem"],
+                "findings": [{"type": "lookup_error", "detail": note, "non_scored": True}],
+            })
+        if not t["packages"]:
+            continue
+        checked = licenses.evaluate_packages(
+            t["packages"], ecosystem=t["ecosystem"], project=project,
+            allow=allow, deny=deny, cache_dir=cache_dir)
+        for result in checked:
+            result["ecosystem"] = t["ecosystem"]
+        results.extend(checked)
+
+    for d in declined:
+        results.append({
+            "name": Path(d["source"]).name or d["source"],
+            "version": None,
+            "ecosystem": d["ecosystem"],
+            "findings": [{"type": "lookup_error", "detail": str(d["error"]),
+                          "declined_manifest": True}],
+        })
+
+    if not results:
+        print(f"[!] No packages found in {args.target}", file=sys.stderr)
+        return 2
+
+    return _finish_report(
+        results, args, heading="vsac licenses",
+        notes=[f"project license: {project['expression']} ({project['source']})"],
+    )
+
+
 def _safe_text(value: object) -> str:
     """
     Render untrusted (feed-controlled) text safely for a terminal.
@@ -465,8 +547,11 @@ def _safe_text(value: object) -> str:
     return "".join(out)
 
 
-def _print_human(report: dict) -> None:
-    print(f"vsac scan — {_safe_text(report['repo'])}")
+def _print_human(report: dict, heading: str = "vsac scan",
+                 notes: Optional[list[str]] = None) -> None:
+    print(f"{heading} — {_safe_text(report['repo'])}")
+    for note in notes or []:
+        print(f"  {_safe_text(note)}")
     print(f"  {report['summary']['total']} finding(s): "
           f"{report['summary']['CRITICAL']} critical, {report['summary']['HIGH']} high, "
           f"{report['summary']['MEDIUM']} medium, {report['summary']['LOW']} low, "
@@ -538,6 +623,24 @@ def build_parser() -> argparse.ArgumentParser:
                         help="Annotate BOM components with source-import reachability "
                              "(heuristic, offline; default: off)")
     p_sbom.set_defaults(func=cmd_sbom)
+
+    p_licenses = sub.add_parser("licenses", parents=[common],
+                                help="License-compliance check from cached registry metadata (no network)")
+    p_licenses.add_argument("--project-license", metavar="SPDX", default=None,
+                            help="Project license (SPDX id/expression). Default: detect from "
+                                 "pyproject.toml/package.json/README, else Unknown")
+    p_licenses.add_argument("--allow", metavar="SPDX,...", default=None,
+                            help="Extra allowed license ids, comma-separated "
+                                 "(extends the default permissive allowlist)")
+    p_licenses.add_argument("--deny", metavar="SPDX,...", default=None,
+                            help="Denied license ids, comma-separated (deny wins over allow)")
+    p_licenses.add_argument("--json", action="store_true",
+                            help="Emit finding-envelope-conformant JSON instead of human output")
+    p_licenses.add_argument("--gate", choices=["CRITICAL", "HIGH", "MEDIUM", "LOW", "INFO"],
+                            default=_DEFAULT_GATE,
+                            help=f"Minimum scored severity that fails the check "
+                                 f"(default: {_DEFAULT_GATE}). Non-scored findings always fail closed.")
+    p_licenses.set_defaults(func=cmd_licenses)
 
     return parser
 

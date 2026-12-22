@@ -591,3 +591,113 @@ Locked rules:
   (`cmd_scan`, `cmd_sbom`, `--reachability`), `schema.py` (native-field
   passthrough), `sbom.py` (`_reachability_properties`),
   `tests/test_reachability.py`.
+
+## 21. License compliance is an offline, cache-only advisory check (VS-I6)
+
+`vsac licenses` is a separate subcommand, not a `scan --licenses` flag, so
+scan's output and exit behavior are unchanged. It reads only the refresh
+cache, like scan/sbom (§1), and reuses scan's finding envelope and gate
+convention (§7).
+
+Normalization (`licenses.py`):
+
+- Declared licenses come from cached registry metadata only: PyPI
+  `info.license` + `license_expression` + `License ::` classifiers, npm
+  `license`/`licenses` (string, legacy `{"type": ...}` object, or list),
+  crates.io per-version `license`. No registry is queried.
+- Values are normalized to SPDX-ish ids; `AND`/`OR`/`WITH`/parentheses are
+  parsed. A `WITH` exception is ignored for classification (the base
+  license governs). Classifier and alias spellings, including deprecated
+  Trove names, are folded; an already-SPDX-looking id (`CC-BY-4.0`) is
+  preserved rather than forced to Unknown. Word forms such as
+  `GPL-3.0 or later` are matched as whole-string aliases (before expression
+  parsing) and fold to `GPL-3.0-or-later` -- the "or later" suffix must
+  never erase the copyleft signal. A version-less `GPL or later` /
+  `AGPL or later` stays the family id (`GPL`/`AGPL`): a bare family name is
+  never a version guess. In a non-expression list, `/` and `|` mean OR,
+  `,` and `;` mean AND, and the words keep their own meaning.
+- Several independent declarations (npm `licenses` list, multiple
+  classifiers) become `Multiple (...)` and are classified as AND -- npm's
+  list is not an SPDX expression, so a choice is never assumed.
+- An operand that cannot be parsed is kept as `Unknown`, never dropped:
+  `MIT AND Foo Bar License` is `MIT AND Unknown` (unknown at best), not a
+  clean MIT. The same applies inside parenthesized groups.
+- Hitting a bound (`MAX_RAW_VALUES`, `MAX_CLASSIFIERS`, the de-dupe cap)
+  sets a truncated flag and inserts Unknown ahead of the survivors: the
+  discarded tail could hide a copyleft declaration, so the prefix is never
+  reported as the complete answer.
+- A requested npm/crates version that is absent from the cached document
+  yields `Unknown`; another version's license -- or npm's top-level field,
+  which npm keeps for the latest release -- is never borrowed for it.
+- `Unknown` is the only answer for missing, empty or unusable metadata
+  (including explicit non-answers such as `N/A` and `NOASSERTION`) and is
+  never permissive.
+
+Known limitation: PyPI's JSON API is per-project and its `info` block
+describes the LATEST release, so a pinned PyPI dependency's cached license
+may belong to a newer version. VSac reports it as advisory data, not
+per-version proof. The alternative -- the per-version endpoint
+`/pypi/{name}/{version}/json` -- would change the refresh/cache contract,
+so it is documented rather than done here. npm and crates.io documents carry
+per-version data and are matched strictly.
+
+Classification:
+
+- **allowed**: on the permissive allowlist (MIT, Apache-2.0,
+  BSD-2/3-Clause, ISC, 0BSD, PSF-2.0, MPL-2.0 by default) and not denied; a
+  compatible copyleft branch; or an allowed branch of an OR.
+- **conflict**: denied, strong copyleft (GPL/AGPL/SSPL) against a
+  non-copyleft project license, proprietary, or an AND containing one.
+- **review**: weak copyleft (LGPL always; MPL/EPL/CDDL when not on the
+  allowlist -- MPL-2.0 is allowed by default, so the docs and behavior
+  agree), an unlisted named license, or copyleft under an Unknown project
+  license.
+- **unknown**: no usable metadata.
+- OR semantics: any allowed branch is a valid choice. AND semantics: the
+  worst branch, with unknown outranking review.
+- Project license priority: `--project-license` > pyproject.toml >
+  package.json > README license section > Unknown. Unknown is not evidence
+  of conflict, so copyleft becomes review rather than conflict.
+
+Severity and category:
+
+- conflict -> MEDIUM `license-conflict`; review -> LOW `license-conflict`;
+  unknown metadata -> INFO `lookup-error`, scored (not non_scored). The
+  lookup-error choice reuses the existing "could not assess" convention;
+  `license-conflict` is reserved for an actual comparison. A completely
+  unknown metadata set therefore never passes silently: it always emits a
+  finding and gates at `--gate INFO`.
+- A missing cache entry stays `coverage-gap` (non-scored, fail closed) and
+  an unusable cache entry stays `lookup-error` + `cache_invalid`, exactly
+  as scan (§3/§4). A registry fetch failure remains a scored MEDIUM
+  lookup-error (§4).
+
+Cache validation: `cache._validate_registry_meta` type-checks every newly
+read field -- PyPI `info.license`/`license_expression` strings, npm
+top-level and per-version `license`/`licenses` (string, object, or list of
+those, so old packages stay readable), crates per-version
+`license`/`license_file` strings. Malformed entries fail closed as
+non-scored lookup-errors; because scan reads the same validated entries,
+that also applies there (fail-closed, §8).
+
+Bounds: `MAX_LICENSE_FIELD` (512), `MAX_IDS` (16), `MAX_TOKENS` (64),
+`MAX_DEPTH` (8), `MAX_CLASSIFIERS` (500), `MAX_RAW_VALUES` (32) -- registry
+metadata is remote input (§18/§19).
+
+CLI: `vsac licenses <path> [--ecosystem] [--cache-dir]
+[--project-license SPDX] [--allow SPDX,...] [--deny SPDX,...] [--json]
+[--gate SEVERITY]`. `--allow` extends the default allowlist; `--deny` wins
+over it. Entries are matched exactly after normalization, except family
+roots (GPL, AGPL, LGPL, BSD, MPL, EPL, SSPL, CDDL, CPL, Apache), which match
+their whole family: `--deny GPL` denies `GPL-3.0-only`, `--deny BSD` covers
+both BSD clauses, and `--deny MIT` does not cover `MIT-0`. Family roots are
+kept as roots (never alias-expanded to one member, which is what made
+`--deny BSD` miss `BSD-2-Clause`), and `--allow` follows the same rule. Exit
+codes follow §7.
+
+- Enforcing sites: `licenses.py` (`normalize_license`,
+  `license_from_registry`, `classify`, `evaluate_package`,
+  `detect_project_license`), `cache.py` (`_validate_registry_meta`,
+  `_npm_license_value_ok`), `schema.py` (`_CATEGORY_MAP`, `_severity_for`,
+  `_title_for`), `cli.py` (`cmd_licenses`, `_finish_report`),
+  `tests/test_licenses.py`.

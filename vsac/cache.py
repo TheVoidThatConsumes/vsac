@@ -250,12 +250,33 @@ def _validate_osv_vulns(vulns: object) -> Optional[str]:
     return None
 
 
+def _npm_license_value_ok(value: object) -> bool:
+    """
+    npm license fields are historically heterogeneous: a string, an object
+    ({"type": "MIT", "url": ...} in old packages), or a list of either (the
+    legacy `licenses` array). All of those are usable; anything else is not.
+    """
+    if value is None or isinstance(value, str):
+        return True
+    if isinstance(value, dict):
+        return value.get("type") is None or isinstance(value.get("type"), str)
+    if isinstance(value, list):
+        return all(
+            isinstance(item, str)
+            or (isinstance(item, dict)
+                and (item.get("type") is None or isinstance(item.get("type"), str)))
+            for item in value
+        )
+    return False
+
+
 def _validate_registry_meta(meta: object, ecosystem: str) -> Optional[str]:
     """
     Deep-check the registry metadata fields VSac actually reads
-    (slopsquat dates, SBOM licenses, OUTDATED latest-version). A dict
-    whose inner fields are the wrong type is just as broken as a
-    non-dict -- and must fail closed, not raise AttributeError later.
+    (slopsquat dates, SBOM licenses, OUTDATED latest-version, license
+    compliance). A dict whose inner fields are the wrong type is just as
+    broken as a non-dict -- and must fail closed, not raise
+    AttributeError later.
     """
     if meta is None:
         return None
@@ -273,6 +294,12 @@ def _validate_registry_meta(meta: object, ecosystem: str) -> Optional[str]:
                 or not all(isinstance(c, str) for c in classifiers)
             ):
                 return "registry_meta.info.classifiers is not a list of strings"
+            # License compliance reads these; null is "not provided",
+            # anything else non-string is unusable data.
+            for field in ("license", "license_expression"):
+                value = info.get(field)
+                if value is not None and not isinstance(value, str):
+                    return f"registry_meta.info.{field} is not a string"
             # Fields the slopsquatting signals read (name identity,
             # author/maintainer count). Registry JSON uses null for
             # "not provided"; anything else non-string is unusable.
@@ -290,6 +317,9 @@ def _validate_registry_meta(meta: object, ecosystem: str) -> Optional[str]:
         name_field = meta.get("name")
         if name_field is not None and not isinstance(name_field, str):
             return "registry_meta.name is not a string"
+        for field in ("license", "licenses"):
+            if not _npm_license_value_ok(meta.get(field)):
+                return f"registry_meta.{field} is not a string, object, or list of those"
         versions = meta.get("versions")
         if versions is not None and (
             not isinstance(versions, dict)
@@ -301,6 +331,10 @@ def _validate_registry_meta(meta: object, ecosystem: str) -> Optional[str]:
             # `_npmUser` as an object, and `dist.attestations` as an object
             # when provenance exists; anything else is unusable data.
             for version, manifest in versions.items():
+                for field in ("license", "licenses"):
+                    if not _npm_license_value_ok(manifest.get(field)):
+                        return (f"registry_meta.versions[{version!r}].{field} "
+                                f"is not a string, object, or list of those")
                 npm_user = manifest.get("_npmUser")
                 if npm_user is not None and not isinstance(npm_user, (dict, str)):
                     return f"registry_meta.versions[{version!r}]._npmUser is not an object or string"
@@ -360,6 +394,10 @@ def _validate_registry_meta(meta: object, ecosystem: str) -> Optional[str]:
                 created_at = version.get("created_at")
                 if created_at is not None and not isinstance(created_at, str):
                     return f"registry_meta.versions[{index}].created_at is not a string"
+                for field in ("license", "license_file"):
+                    value = version.get(field)
+                    if value is not None and not isinstance(value, str):
+                        return f"registry_meta.versions[{index}].{field} is not a string"
         crate = meta.get("crate")
         if crate is not None:
             if not isinstance(crate, dict):

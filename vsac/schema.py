@@ -36,6 +36,11 @@ Enrichment errors (KEV/EPSS unusable) map to lookup-error but are
 special-cased to INFO: enrichment is optional, so they must not fail
 closed like a coverage gap.
 
+License-compliance findings (VS-I6) use the registered license-conflict
+category: a conflict is MEDIUM, a weak-copyleft/unlisted license needing
+review is LOW, and a dependency with no usable license metadata is an
+INFO lookup-error (could not assess -- never a silent pass).
+
 REACHABILITY (VS-I5): a CVE finding may carry the native `reachability`
 field (state + bounded source evidence). It is an annotation only -- it
 never changes the CVE's severity, category, or id, and `not_found` is
@@ -66,6 +71,13 @@ _CATEGORY_MAP = {
     ("enrichment_error", None): "lookup-error",
     ("coverage-gap", None): "coverage-gap",
     ("digest", None): "known-vulnerability",  # fallback; the entry's category wins
+    # License compliance: a real comparison that found an incompatibility
+    # (or needs review) is license-conflict; "no usable metadata" is the
+    # existing "could not assess" lookup-error, never a silent pass.
+    ("license", "CONFLICT"): "license-conflict",
+    ("license", "REVIEW"): "license-conflict",
+    ("license", "UNKNOWN"): "lookup-error",
+    ("license", None): "license-conflict",
 }
 
 # short code used in the id's middle segment, e.g. VS-CVE-001
@@ -79,6 +91,7 @@ _ID_CODE_MAP = {
     ("enrichment_error", None): "ENRICH",
     ("coverage-gap", None): "GAP",
     ("digest", None): "DIGEST",
+    ("license", None): "LIC",
 }
 
 # A digest-tier finding's category comes from the (validated) snapshot entry,
@@ -105,6 +118,7 @@ _ADVISORY_SEVERITY = {
     "dependency-stale": "INFO",
     "lookup-error": "MEDIUM",
     "coverage-gap": "INFO",
+    "license-conflict": "MEDIUM",
 }
 
 
@@ -152,6 +166,10 @@ def _severity_for(finding: dict) -> str:
         # Optional enrichment is unusable. INFO keeps it visible without
         # failing the default gate -- it is not a coverage gap.
         return "INFO"
+    if finding["type"] == "license":
+        # Internal status -> envelope severity: conflict MEDIUM, review LOW,
+        # unknown INFO (it is a could-not-assess note, not a conflict).
+        return _SEVERITY_MAP.get(finding.get("severity", "unknown"), "INFO")
     category = _category_for(finding)
     return _ADVISORY_SEVERITY.get(category, "INFO")
 
@@ -208,6 +226,14 @@ def _title_for(finding: dict, name: str, version: Optional[str]) -> str:
         return f"Supply-chain signal for {pkg}"
     if finding["type"] == "slopsquatting":
         return f"Possible slopsquatting: {pkg}"
+    if finding["type"] == "license":
+        subtype = finding.get("id")
+        declared = finding.get("license") or "unknown"
+        if subtype == "CONFLICT":
+            return f"License conflict: {pkg} ({declared})"
+        if subtype == "REVIEW":
+            return f"License review needed: {pkg} ({declared})"
+        return f"License metadata unavailable for {pkg}"
     if finding["type"] == "lookup_error":
         return f"Lookup failed for {pkg} during last refresh"
     if finding["type"] == "coverage-gap":
@@ -284,6 +310,11 @@ def to_findings(scan_results: list[dict], ecosystem: str = "PyPI") -> list[dict]
             # explainable instead of collapsing into one score.
             if f.get("signals"):
                 envelope_finding["signals"] = f["signals"]
+            # License compliance (VS-I6) native fields: the normalized
+            # declared license and the project license it was compared to.
+            if f.get("type") == "license":
+                envelope_finding["license"] = f.get("license")
+                envelope_finding["project_license"] = f.get("project_license")
             # EPSS rides alongside the CVE finding as its own signal;
             # these fields never replace or rescale the CVSS severity.
             for key in ("kev", "epss", "epss_percentile", "epss_source", "epss_date"):
