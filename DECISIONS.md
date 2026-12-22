@@ -372,3 +372,73 @@ bug). Each generation is scored exactly:
 - Enforcing sites: `cvss.py` (`v4_base_score`, `_v4_macrovector`,
   `_V4_MACROVECTOR_SCORES`, `severity_for_vuln`), `schema.py`
   (`_SEVERITY_MAP`), `tests/test_cvss.py`.
+
+## 18. Metadata-based slopsquatting signals (VS-I3)
+
+Slopsquatting detection beyond name patterns and "not found on the
+registry" is built from separate, named metadata signals, evaluated
+offline from the cached `registry_meta` blob. A signal is
+`{name, state, observation}` with `state` one of `positive` (raises
+suspicion), `negative` (does not) or `unknown` (the metadata does not
+answer the question). Signals never average into a score and never
+downgrade each other.
+
+| signal            | observation                                                        | positive when |
+|-------------------|--------------------------------------------------------------------|---------------|
+| `package_age`     | first release date and age                                         | first release < 90 days ago (clearly future-dated metadata is also positive; sub-tolerance clock skew reads as age zero) |
+| `release_cadence` | distinct release days, sliding window                              | >= 5 release days within ANY 14-day window (publish burst, even on an old package) |
+| `downloads`       | count and source, only when the metadata actually carries one      | count < 100 |
+| `maintainers`     | author/maintainer identity count; npm publisher change             | npm `maintainers` list present but empty, or a recent publisher takeover |
+| `provenance`      | npm provenance attestation presence across versions                | attestation present on older versions but gone from latest |
+| `name_distance`   | NFKC-folded, capped edit distance to a small curated popular-name list | distance <= 1 for names >= 5 characters, or 2 for names >= 6 |
+| `name_collision`  | exact name vs normalized name vs registry-reported name             | npm non-canonical exact name, or registry identity mismatch |
+
+Locked rules:
+
+- **`registry_status: not_found` is the strongest signal.** Scan
+  short-circuits every metadata heuristic for it and reports its own
+  `registry_status` signal; there is nothing cached to evaluate when the
+  package does not exist.
+- **`unknown` is never `false`.** A field the registry does not expose
+  must not read as "0 downloads", "no maintainers" or "no provenance".
+  Concretely: PyPI's JSON API has no download counts and no per-package
+  trusted-publishing field, so both signals are `unknown` there (never
+  zero/false); PyPI's `author`/`maintainer` keys are always present and
+  usually null/empty on legacy packages, so unset fields are `unknown`
+  too -- only npm's `maintainers` list, which is meaningful when present,
+  turns emptiness into a positive. crates.io's cached document has no
+  owner list, so maintainer history is `unknown`; only npm exposes
+  per-version publishers (`_npmUser`) and attestations
+  (`dist.attestations`). Provenance absence alone is `unknown`, not a
+  positive: npm does not require attestations, so their absence is not
+  evidence of squatting, and a malformed latest manifest is `unknown`
+  rather than "attestation missing".
+- **Downloads are only read where present.** crates.io's `crate`
+  object carries `recent_downloads`/`downloads`; a cached npm document
+  that happens to carry `downloads` is supported too. PyPI's JSON has
+  none and VSac never invents one.
+- **Severity and gate are unchanged (§6, §7).** Any positive signal
+  emits the `slopsquatting` finding, which stays locked **HIGH**. There
+  is deliberately no threshold at which a lone weak signal becomes
+  "clean": a single positive signal is a finding, and it gates at the
+  default `--gate HIGH` like any other HIGH. Signals do not create new
+  severities.
+- **Bounded and type-checked.** All metadata is remote input: dates are
+  capped at `MAX_DATE_ENTRIES`, version maps at `MAX_VERSION_SCAN`,
+  names at `MAX_NAME_LEN` for the distance search, the popular-name
+  lists at ten entries per ecosystem, every observation at
+  `MAX_SIGNAL_OBSERVATION`, and the edit distance at
+  `MAX_EDIT_DISTANCE` with an early-abandoning DP. `cache.py`'s
+  `_validate_registry_meta` is extended for every newly-read field
+  (`info.name/author/maintainer*`, npm `name`/`maintainers`/`downloads`/
+  `dist-tags`, crates `crate.name`/`crate.downloads`), so a malformed
+  cached entry fails closed as a non-scored lookup-error; library
+  callers that bypass the cache still get in-module guards, which turn
+  malformed metadata into `unknown`, never a crash and never a false
+  negative.
+
+- Enforcing sites: `slopsquat.py` (`evaluate_signals`, `_signal`,
+  `_levenshtein_within`, `_maintainer_identities`, `_npm_publisher_change`,
+  `_provenance_signal`, `_name_collision_signal`, `evaluate`), `scan.py`
+  (not-found signal), `schema.py` (`signals` passthrough), `cache.py`
+  (`_validate_registry_meta`), `tests/test_slopsquat.py`.

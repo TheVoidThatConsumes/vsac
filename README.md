@@ -44,7 +44,14 @@ Findings cover:
 - **Outdated / stale dependencies** (advisory signals, not
   vulnerabilities; the OUTDATED signal is currently PyPI-only)
 - **Slopsquatting** — package names matching patterns commonly seen in
-  AI-hallucinated dependencies, and newly-registered packages
+  AI-hallucinated dependencies, plus registry-metadata signals: package
+  age and release cadence, download counts where the registry provides
+  them, maintainer/author identity and change, provenance/trusted-
+  publishing indicators where exposed, edit distance to popular package
+  names, and exact-vs-normalized name collisions. Each contributing
+  signal is listed on the finding (`signals`: name + observation), never
+  collapsed into one opaque score; a name missing from the registry stays
+  the strongest signal
 - **Lookup/coverage signals** — refresh failures, unusable or expired
   cache entries, unpinned dependencies OSV cannot assess, and packages
   missing from the cache. Missing KEV/EPSS data is *not* one of these:
@@ -139,7 +146,7 @@ are in [RELEASING.md](RELEASING.md).
 
 Per the Gossamer Suite's design ledger, in order:
 1. ~~Local CVE scanning (OSV-derived local cache)~~ done
-2. ~~Slopsquatting detection~~ done
+2. ~~Slopsquatting detection (name patterns + registry-metadata signals)~~ done
 3. ~~SBOM generation (CycloneDX 1.7 / SPDX 2.3)~~ done
 4. Digest tier: ~~CISA KEV + EPSS enrichment~~ done; OSSF Malicious
    Packages correlation, composite risk scoring, `--explain-score`

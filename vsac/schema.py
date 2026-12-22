@@ -241,6 +241,12 @@ def to_findings(scan_results: list[dict], ecosystem: str = "PyPI") -> list[dict]
                 envelope_finding["fixed"] = f["fixed"]
             if f.get("source"):
                 envelope_finding["source"] = f["source"]
+            # Named, bounded signal observations (slopsquatting metadata
+            # heuristics): a native field, kept as a list of
+            # {name, state, observation} dicts so each signal stays
+            # explainable instead of collapsing into one score.
+            if f.get("signals"):
+                envelope_finding["signals"] = f["signals"]
             # EPSS rides alongside the CVE finding as its own signal;
             # these fields never replace or rescale the CVSS severity.
             for key in ("kev", "epss", "epss_percentile", "epss_source", "epss_date"):

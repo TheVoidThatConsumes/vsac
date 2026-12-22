@@ -273,6 +273,12 @@ def _validate_registry_meta(meta: object, ecosystem: str) -> Optional[str]:
                 or not all(isinstance(c, str) for c in classifiers)
             ):
                 return "registry_meta.info.classifiers is not a list of strings"
+            # Fields the slopsquatting signals read (name identity,
+            # author/maintainer count). Registry JSON uses null for
+            # "not provided"; anything else non-string is unusable.
+            for field in ("name", "author", "maintainer", "author_email", "maintainer_email"):
+                if field in info and info[field] is not None and not isinstance(info[field], str):
+                    return f"registry_meta.info.{field} is not a string"
         releases = meta.get("releases")
         if releases is not None:
             if not isinstance(releases, dict):
@@ -281,21 +287,91 @@ def _validate_registry_meta(meta: object, ecosystem: str) -> Optional[str]:
                 if not isinstance(files, list) or any(not isinstance(f, dict) for f in files):
                     return f"registry_meta.releases[{release_version!r}] is not a list of objects"
     elif ecosystem == "npm":
+        name_field = meta.get("name")
+        if name_field is not None and not isinstance(name_field, str):
+            return "registry_meta.name is not a string"
         versions = meta.get("versions")
         if versions is not None and (
             not isinstance(versions, dict)
             or any(not isinstance(v, dict) for v in versions.values())
         ):
             return "registry_meta.versions is not an object of objects"
+        if isinstance(versions, dict):
+            # Per-version fields the slopsquatting signals read. npm sends
+            # `_npmUser` as an object, and `dist.attestations` as an object
+            # when provenance exists; anything else is unusable data.
+            for version, manifest in versions.items():
+                npm_user = manifest.get("_npmUser")
+                if npm_user is not None and not isinstance(npm_user, (dict, str)):
+                    return f"registry_meta.versions[{version!r}]._npmUser is not an object or string"
+                dist = manifest.get("dist")
+                if dist is not None:
+                    if not isinstance(dist, dict):
+                        return f"registry_meta.versions[{version!r}].dist is not an object"
+                    attestations = dist.get("attestations")
+                    if attestations is not None and not isinstance(attestations, dict):
+                        return (f"registry_meta.versions[{version!r}].dist.attestations "
+                                f"is not an object")
         time_map = meta.get("time")
-        if time_map is not None and not isinstance(time_map, dict):
-            return "registry_meta.time is not an object"
+        if time_map is not None:
+            if not isinstance(time_map, dict):
+                return "registry_meta.time is not an object"
+            if any(not isinstance(v, str) for v in time_map.values()):
+                return "registry_meta.time has a non-string timestamp"
+        author = meta.get("author")
+        if author is not None and not isinstance(author, (str, dict)):
+            return "registry_meta.author is not a string or object"
+        maintainers = meta.get("maintainers")
+        if maintainers is not None and (
+            not isinstance(maintainers, list)
+            or any(not isinstance(m, (dict, str)) for m in maintainers)
+        ):
+            return "registry_meta.maintainers is not a list of objects or strings"
+        downloads = meta.get("downloads")
+        if downloads is not None:
+            if isinstance(downloads, bool):
+                return "registry_meta.downloads is not a number or object"
+            if isinstance(downloads, int):
+                if downloads < 0:
+                    return "registry_meta.downloads is negative"
+            elif isinstance(downloads, dict):
+                for field in ("last_month", "monthly", "weekly", "total"):
+                    if field in downloads:
+                        value = downloads[field]
+                        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+                            return (f"registry_meta.downloads.{field} is not a "
+                                    f"non-negative integer")
+            else:
+                return "registry_meta.downloads is not a number or object"
+        dist_tags = meta.get("dist-tags")
+        if dist_tags is not None:
+            if not isinstance(dist_tags, dict):
+                return "registry_meta.dist-tags is not an object"
+            if "latest" in dist_tags and not isinstance(dist_tags["latest"], str):
+                return "registry_meta.dist-tags.latest is not a string"
     elif ecosystem == "rust":
         versions = meta.get("versions")
         if versions is not None and (
             not isinstance(versions, list) or any(not isinstance(v, dict) for v in versions)
         ):
             return "registry_meta.versions is not a list of objects"
+        if isinstance(versions, list):
+            for index, version in enumerate(versions):
+                created_at = version.get("created_at")
+                if created_at is not None and not isinstance(created_at, str):
+                    return f"registry_meta.versions[{index}].created_at is not a string"
+        crate = meta.get("crate")
+        if crate is not None:
+            if not isinstance(crate, dict):
+                return "registry_meta.crate is not an object"
+            crate_name = crate.get("name")
+            if crate_name is not None and not isinstance(crate_name, str):
+                return "registry_meta.crate.name is not a string"
+            for field in ("downloads", "recent_downloads"):
+                if field in crate:
+                    value = crate[field]
+                    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+                        return f"registry_meta.crate.{field} is not a non-negative integer"
     return None
 
 

@@ -31,8 +31,10 @@ Finding types:
                         coverage gap: enrichment is optional, so this is
                         scored INFO rather than failing closed.
   - "supply chain"   — OUTDATED (here) / STALE (from vsac.slopsquat)
-  - "slopsquatting"  — not-found / newly-registered / sloppy-name signals,
-                        from vsac.slopsquat plus the not-found check below
+  - "slopsquatting"  — not-found / metadata-heuristic / sloppy-name
+                        signals, from vsac.slopsquat plus the not-found
+                        check below (not-found is the strongest: it
+                        short-circuits every metadata heuristic)
   - "lookup_error"   — the cached refresh recorded an OSV or registry
                         fetch failure (i.e. it WAS attempted, but failed),
                         or the cached entry is malformed/expired, or the
@@ -262,10 +264,18 @@ def scan_one_package(name: str, version: Optional[str], ecosystem: str = "PyPI",
     registry_status = entry.get("registry_status")
 
     if registry_status == "not_found":
+        # Strongest slopsquatting signal: the name does not exist at all.
+        # It short-circuits the metadata heuristics below -- there is no
+        # registry metadata to evaluate when the package was never found.
         label = {"npm": "npm registry", "rust": "crates.io"}.get(ecosystem, "PyPI")
         findings.append({
             "type": "slopsquatting",
             "detail": f"NOT FOUND on {label} — possible hallucinated package name",
+            "signals": [{
+                "name": "registry_status",
+                "state": "positive",
+                "observation": f"package does not exist on {label}",
+            }],
         })
     elif registry_status == "error":
         findings.append({
