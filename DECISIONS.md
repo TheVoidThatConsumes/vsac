@@ -540,3 +540,54 @@ Matching and findings:
   `--allowed-signers`, `--allow-unsigned`, `--signer-identity`),
   `schema.py` (`_category_for`, `_severity_for`, digest native fields),
   `tests/test_digest.py`.
+
+## 20. Reachability is a heuristic annotation, never a severity change (VS-I5)
+
+Known-vulnerability findings are annotated with a native `reachability`
+field answering "does this project's source import the package?" --
+offline file I/O only, never network (§1). Three states:
+
+| state       | meaning                                                                 |
+|-------------|-------------------------------------------------------------------------|
+| `reachable` | an import matched; bounded `path:line` evidence is kept                  |
+| `not_found` | relevant source was scanned and nothing matched -- **not** proof of non-exploitability |
+| `unknown`   | nothing conclusive could be scanned (no relevant source, unsupported ecosystem, no importable name) |
+
+Locked rules:
+
+- **`not_found` never downgrades or removes a CVE.** A vulnerable
+  dependency that the project's own source does not import is still a
+  vulnerable dependency: it can be transitive, dev/test-only, imported
+  dynamically, or simply missed by the heuristic. The CVE finding keeps
+  its CVSS-derived severity, category and id, and gates exactly as
+  before. `reachable` does not raise severity either.
+- **No separate finding.** Reachability rides on the existing CVE finding
+  as a native field (`schema.py` passes it through); it deliberately does
+  not emit an extra INFO finding, so the severity scale, summary counts
+  and `--gate` semantics are untouched. KEV findings stay a separate fact
+  (§16) and are not re-decorated; digest findings (§19) are unaffected.
+- **Heuristic matching, normalized per language.** Python top-level
+  module (`from foo.bar import x` -> `foo`; `-` -> `_`, case-folded),
+  JS/TS package (`@scope/pkg/sub` -> `@scope/pkg`), Rust crate (`-` ->
+  `_`), Go module-path prefix. Distribution-name aliasing (PyYAML ->
+  `yaml`, beautifulsoup4 -> `bs4`) is a documented false negative: no
+  resolver is consulted.
+- **Bounded.** `MAX_FILES`, `MAX_FILE_BYTES`, `MAX_EVIDENCE` and
+  `MAX_MATCHES` cap the walk, the per-file read, stored evidence and
+  counted matches. Hidden directories and `.git`/`node_modules`/venv/
+  vendor/build/target trees are pruned; non-regular files (FIFOs,
+  devices, sockets, symlinks) are never opened, and binary (a NUL byte
+  anywhere), non-UTF-8 and minified files (a line over `MAX_LINE_CHARS`,
+  or a `.min.` name) are skipped. A skipped file is never counted as
+  scanned clean; `truncated` is tracked per dependency and records that a
+  cap was hit, while a file that could not be read is surfaced in
+  `reason` instead of silently weakening `not_found`.
+- **CLI default.** `vsac scan` annotates by default; `--no-reachability`
+  opts out. `vsac sbom` is the reverse (off by default; `--reachability`
+  adds a `vsac:reachability` CycloneDX property or an SPDX package
+  comment).
+
+- Enforcing sites: `reachability.py` (`scan_project`), `cli.py`
+  (`cmd_scan`, `cmd_sbom`, `--reachability`), `schema.py` (native-field
+  passthrough), `sbom.py` (`_reachability_properties`),
+  `tests/test_reachability.py`.

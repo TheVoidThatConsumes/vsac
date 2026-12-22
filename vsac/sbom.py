@@ -142,8 +142,21 @@ def _cached_license(name: str, version: Optional[str], ecosystem: str,
     return _license_from_registry(entry.get("registry_meta"), ecosystem, version)
 
 
+def _reachability_properties(name: str, ecosystem: str, reachability: Optional[dict]) -> list:
+    """CycloneDX properties for a component's reachability annotation, if any."""
+    annotation = (reachability or {}).get((ecosystem, name))
+    if not annotation:
+        return []
+    props = [{"name": "vsac:reachability", "value": annotation["state"]}]
+    if annotation.get("evidence"):
+        props.append({"name": "vsac:reachability:evidence",
+                      "value": ", ".join(annotation["evidence"])})
+    return props
+
+
 def _cyclonedx(packages: list, ecosystem: str, product_name: str, cache_dir: Path,
-               entries: Optional[dict] = None) -> dict:
+               entries: Optional[dict] = None,
+               reachability: Optional[dict] = None) -> dict:
     components = []
     for name, version in packages:
         comp: dict = {
@@ -157,6 +170,9 @@ def _cyclonedx(packages: list, ecosystem: str, product_name: str, cache_dir: Pat
         lic = _cached_license(name, version, ecosystem, cache_dir, entries)
         if lic:
             comp["licenses"] = [{"license": {"name": lic}}]
+        props = _reachability_properties(name, ecosystem, reachability)
+        if props:
+            comp["properties"] = props
         components.append(comp)
 
     return {
@@ -176,7 +192,7 @@ def _cyclonedx(packages: list, ecosystem: str, product_name: str, cache_dir: Pat
 
 
 def _spdx(packages: list, ecosystem: str, product_name: str, cache_dir: Path,
-          entries: Optional[dict] = None) -> dict:
+          entries: Optional[dict] = None, reachability: Optional[dict] = None) -> dict:
     # documentNamespace must be a valid URI. A directory named
     # "proj space" must not produce a raw space in it.
     namespace_slug = re.sub(r"[^A-Za-z0-9._-]+", "-", product_name).strip("-") or "project"
@@ -206,7 +222,7 @@ def _spdx(packages: list, ecosystem: str, product_name: str, cache_dir: Path,
     for i, (name, version) in enumerate(packages):
         spdx_id = f"SPDXRef-Package-{i}-{re.sub(r'[^A-Za-z0-9.]', '-', name)}"
         lic = _cached_license(name, version, ecosystem, cache_dir, entries)
-        spdx_packages.append({
+        spdx_pkg = {
             "SPDXID": spdx_id,
             "name": name,
             "versionInfo": version or "NOASSERTION",
@@ -222,7 +238,14 @@ def _spdx(packages: list, ecosystem: str, product_name: str, cache_dir: Path,
                     "referenceLocator": _purl(name, version, ecosystem),
                 }
             ],
-        })
+        }
+        annotation = (reachability or {}).get((ecosystem, name))
+        if annotation:
+            comment = f"vsac reachability: {annotation['state']}"
+            if annotation.get("evidence"):
+                comment += f" ({', '.join(annotation['evidence'])})"
+            spdx_pkg["comment"] = comment
+        spdx_packages.append(spdx_pkg)
         relationships.append({
             "spdxElementId": "SPDXRef-Package-root",
             "relationshipType": "DEPENDS_ON",  # top-level dependency, per CRA's minimum coverage
@@ -246,7 +269,8 @@ def _spdx(packages: list, ecosystem: str, product_name: str, cache_dir: Path,
 
 def build_sbom(packages: list[tuple[str, Optional[str]]], ecosystem: str,
                product_name: str, fmt: str = "cyclonedx",
-               cache_dir: Optional[Path] = None) -> dict:
+               cache_dir: Optional[Path] = None,
+               reachability: Optional[dict] = None) -> dict:
     """
     Build a BOM document from a parsed dependency list.
 
@@ -255,6 +279,9 @@ def build_sbom(packages: list[tuple[str, Optional[str]]], ecosystem: str,
     fmt: "cyclonedx" (default) or "spdx".
     cache_dir: override for the refresh cache root; defaults to
         cache.DEFAULT_CACHE_DIR. Only ever read, never written.
+    reachability: optional {(ecosystem, name): record} from
+        reachability.scan_project. When given, each annotated component
+        carries it (CycloneDX property / SPDX comment). Off by default.
     """
     if fmt not in ("cyclonedx", "spdx"):
         raise ValueError(f"unknown SBOM format: {fmt!r} (expected 'cyclonedx' or 'spdx')")
@@ -262,5 +289,5 @@ def build_sbom(packages: list[tuple[str, Optional[str]]], ecosystem: str,
     # One cache load for the whole BOM, not one per component.
     entries = cache.load_ecosystem_cache(ecosystem, cache_root)
     if fmt == "cyclonedx":
-        return _cyclonedx(packages, ecosystem, product_name, cache_root, entries)
-    return _spdx(packages, ecosystem, product_name, cache_root, entries)
+        return _cyclonedx(packages, ecosystem, product_name, cache_root, entries, reachability)
+    return _spdx(packages, ecosystem, product_name, cache_root, entries, reachability)

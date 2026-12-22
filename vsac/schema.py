@@ -36,6 +36,11 @@ Enrichment errors (KEV/EPSS unusable) map to lookup-error but are
 special-cased to INFO: enrichment is optional, so they must not fail
 closed like a coverage gap.
 
+REACHABILITY (VS-I5): a CVE finding may carry the native `reachability`
+field (state + bounded source evidence). It is an annotation only -- it
+never changes the CVE's severity, category, or id, and `not_found` is
+heuristic absence, not proof of non-exploitability. See reachability.py.
+
 Do not let a future refactor read severity="INFO" on coverage-gap as
 "this is a low-priority finding" -- it means "this finding doesn't
 participate in the severity scale at all," per DECISIONS.md.
@@ -264,6 +269,10 @@ def to_findings(scan_results: list[dict], ecosystem: str = "PyPI") -> list[dict]
                 envelope_finding["fixed"] = f["fixed"]
             if f.get("source"):
                 envelope_finding["source"] = f["source"]
+            # Reachability (VS-I5) is a native annotation on the
+            # known-vulnerability finding: it never rewrites severity.
+            if f.get("reachability") is not None:
+                envelope_finding["reachability"] = f["reachability"]
             if f.get("type") == "digest":
                 # Native fields: the feed's advisory id and the matched
                 # artifact digest. They never replace the envelope's own id.

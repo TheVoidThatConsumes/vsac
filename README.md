@@ -28,6 +28,8 @@ Dependency risk scanner for the [Gossamer Suite](https://github.com/TheVoidThatC
   call**, by design — see [Design](#design-network-isolation) below.
   `--digest` additionally matches packages against a signed, local
   threat-feed snapshot (see [Digest-tier snapshot](#digest-tier-snapshot---digest)).
+  Known-vulnerability findings carry a `reachability` annotation by
+  default (disable with `--no-reachability`).
 - `vsac sbom <target> [--format cyclonedx|spdx]` — emits an SBOM
   (CycloneDX 1.7, or SPDX 2.3 JSON) from the dependency manifest, printed
   as JSON on stdout. **Never makes a network call**: license fields are
@@ -46,6 +48,12 @@ Findings cover:
 - **EPSS probability** (FIRST.org), attached to the CVE finding as its
   own informational fields (`epss`, `epss_percentile`) with provenance.
   KEV and EPSS are never multiplied into CVSS or into each other
+- **Reachability annotation** (heuristic, offline) on known-vulnerability
+  findings: whether the project's source imports the vulnerable package
+  (`reachable` / `not_found` / `unknown`) with bounded `file:line`
+  evidence. It never changes a CVE's severity: `not_found` is not proof
+  (transitive, dynamically imported, or differently-named modules defeat
+  the heuristic). `--no-reachability` turns it off on `scan`
 - **Outdated / stale dependencies** (advisory signals, not
   vulnerabilities; the OUTDATED signal is currently PyPI-only)
 - **Slopsquatting** — package names matching patterns commonly seen in
@@ -81,8 +89,10 @@ pip install vsac
 vsac refresh .
 vsac scan .
 vsac scan . --gate MEDIUM --json
+vsac scan . --no-reachability
 vsac scan . --digest threat-feed-snapshot.json --allowed-signers allowed_signers
 vsac sbom .                          # CycloneDX 1.7 JSON on stdout
+vsac sbom . --reachability           # annotate components with import reachability
 vsac sbom requirements.txt --format spdx   # or SPDX 2.3 JSON
 
 # Or point at a specific file:

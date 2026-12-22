@@ -5,7 +5,9 @@ Ties together the layer split: refresh.py (network, cache-writer) ->
 scan.py (pure cache-eval) -> schema.py (envelope translation) -> stdout
 + process exit code. This file owns none of that logic itself, only
 argument parsing, ecosystem/package-file detection, and output/exit
-plumbing.
+plumbing. reachability.py (offline source-import heuristic) is applied
+here, after cache evaluation, as an annotation on known-vulnerability
+findings -- it never adds or re-scores a finding.
 
 Exit codes (checked in this order):
   2 - usage/parse error (bad file, bad args) - argparse/parsers raise
@@ -33,7 +35,7 @@ import sys
 from pathlib import Path
 from typing import Optional
 
-from . import cache, digest, parsers, sbom, scan, schema
+from . import cache, digest, parsers, reachability, sbom, scan, schema
 from ._version import __version__
 
 # The manifest files recognised per ecosystem, in preference order. Used by
@@ -56,6 +58,12 @@ def _manifest_for_dir(path: Path, ecosystem: str) -> Optional[Path]:
         if candidate.exists():
             return candidate
     return None
+
+
+def _project_root(target: str) -> Path:
+    """The project a target belongs to: the directory itself, or a manifest's parent."""
+    path = Path(target)
+    return path if path.is_dir() else path.parent
 
 
 def _ecosystem_for_file(path: Path) -> str:
@@ -321,6 +329,22 @@ def cmd_scan(args: argparse.Namespace) -> int:
                           "declined_manifest": True}],
         })
 
+    # Reachability (VS-I5): annotate known-vulnerability findings with
+    # whether the project's source imports the package. Native field on
+    # the existing finding only -- never a new finding, never a severity
+    # change. not_found is heuristic absence, not proof of non-exploit.
+    if args.reachability and targets:
+        dep_specs = [(name, t["ecosystem"]) for t in targets for name, _v in t["packages"]]
+        if dep_specs and any(f.get("type") == "CVE" for r in results for f in r["findings"]):
+            reach = reachability.scan_project(_project_root(args.target), dep_specs)
+            for result in results:
+                for finding in result["findings"]:
+                    if finding.get("type") != "CVE":
+                        continue
+                    annotation = reach.get((result.get("ecosystem"), result["name"]))
+                    if annotation is not None:
+                        finding["reachability"] = annotation
+
     if not results:
         print(f"[!] No packages found in {args.target}", file=sys.stderr)
         return 2
@@ -405,8 +429,14 @@ def cmd_sbom(args: argparse.Namespace) -> int:
 
     target = Path(args.target)
     product_name = target.name if target.is_dir() else target.stem
+    # Reachability is off by default for the BOM export; when enabled it
+    # annotates each component (CycloneDX property / SPDX comment).
+    reach = None
+    if args.reachability:
+        reach = reachability.scan_project(
+            _project_root(args.target), [(name, ecosystem) for name, _v in packages])
     doc = sbom.build_sbom(packages, ecosystem=ecosystem, product_name=product_name,
-                          fmt=args.format, cache_dir=args.cache_dir)
+                          fmt=args.format, cache_dir=args.cache_dir, reachability=reach)
     print(json.dumps(doc, indent=2))
     return 0
 
@@ -446,6 +476,14 @@ def _print_human(report: dict) -> None:
         print(f"  [{f['severity']:>8}] {_safe_text(f['id'])}  {_safe_text(f['title'])}")
         if f.get("description"):
             print(f"             {_safe_text(f['description'])}")
+        reach = f.get("reachability")
+        if reach:
+            detail = reach["state"]
+            if reach.get("evidence"):
+                detail += f" ({', '.join(reach['evidence'])})"
+            if reach.get("reason"):
+                detail += f" -- {reach['reason']}"
+            print(f"             reachability: {_safe_text(detail)}")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -470,6 +508,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_scan.add_argument("--json", action="store_true", help="Emit finding-envelope-conformant JSON instead of human output")
     p_scan.add_argument("--no-resolve-installed", action="store_true",
                         help="Do not resolve range/unpinned specs from the running environment")
+    p_scan.add_argument("--reachability", action=argparse.BooleanOptionalAction, default=True,
+                        help="Annotate known-vulnerability findings with whether the project's "
+                             "source imports the package (heuristic, offline; default: on). "
+                             "Never changes severity -- not_found is not proof.")
     p_scan.add_argument("--gate", choices=["CRITICAL", "HIGH", "MEDIUM", "LOW", "INFO"], default=_DEFAULT_GATE,
                         help=f"Minimum scored severity that fails the scan (default: {_DEFAULT_GATE}). "
                              f"Non-scored findings always fail closed regardless of this.")
@@ -492,6 +534,9 @@ def build_parser() -> argparse.ArgumentParser:
                             help="Emit a CycloneDX 1.7 or SPDX 2.3 SBOM from the dependency manifest (no network)")
     p_sbom.add_argument("--format", choices=["cyclonedx", "spdx"], default="cyclonedx",
                         help="SBOM format (default: cyclonedx)")
+    p_sbom.add_argument("--reachability", action=argparse.BooleanOptionalAction, default=False,
+                        help="Annotate BOM components with source-import reachability "
+                             "(heuristic, offline; default: off)")
     p_sbom.set_defaults(func=cmd_sbom)
 
     return parser
