@@ -187,6 +187,9 @@ def cmd_refresh(args: argparse.Namespace) -> int:
 
     cache_dir = Path(args.cache_dir) if args.cache_dir else cache.DEFAULT_CACHE_DIR
     osv_errors = registry_errors = refreshed = unpinned = 0
+    kev_errors = epss_errors = 0
+    # Shared across targets: a polyglot repo fetches the KEV catalog once.
+    enrichment_state: dict = {}
 
     for t in targets:
         for note in t.get("notes", []):
@@ -195,16 +198,26 @@ def cmd_refresh(args: argparse.Namespace) -> int:
             continue
         print(f"  refreshing {len(t['packages'])} {t['ecosystem']} package(s) "
               f"from {t['source']} -> {cache_dir}")
-        result = refresh.refresh_packages(t["packages"], ecosystem=t["ecosystem"], cache_dir=cache_dir)
+        result = refresh.refresh_packages(t["packages"], ecosystem=t["ecosystem"],
+                                          cache_dir=cache_dir,
+                                          enrichment_state=enrichment_state)
         refreshed += result["refreshed"]
         osv_errors += result["osv_errors"]
         registry_errors += result["registry_errors"]
         unpinned += result["unpinned"]
+        kev_errors += result.get("kev_errors", 0)
+        epss_errors += result.get("epss_errors", 0)
 
     print(f"  refreshed: {refreshed}")
     if unpinned:
         print(f"  [!] {unpinned} unpinned package(s) -- OSV lookup skipped; "
               f"pin with == for a real assessment", file=sys.stderr)
+    if kev_errors or epss_errors:
+        print(
+            f"  [!] {kev_errors} KEV fetch error(s), {epss_errors} EPSS fetch error(s) -- "
+            f"recorded in cache, will surface as enrichment lookup-error findings on scan",
+            file=sys.stderr,
+        )
     if osv_errors or registry_errors:
         print(
             f"  [!] {osv_errors} OSV fetch error(s), "
@@ -220,7 +233,7 @@ def cmd_refresh(args: argparse.Namespace) -> int:
         # refresh. Same "nothing to scan" usage error as cmd_scan.
         print(f"[!] No packages found in {args.target}", file=sys.stderr)
         return 2
-    if osv_errors or registry_errors:
+    if osv_errors or registry_errors or kev_errors or epss_errors:
         # Any failed fetch (partial or total) means the cache is
         # incomplete for this run; a zero exit would claim a clean
         # refresh that did not happen.

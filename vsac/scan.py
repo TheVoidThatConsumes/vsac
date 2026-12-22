@@ -21,7 +21,15 @@ touch the cache and don't need to live here) — this module just calls
 into it and merges the results.
 
 Finding types:
-  - "CVE"            — from cached OSV data
+  - "CVE"            — from cached OSV data (carries EPSS metadata when
+                        cached; EPSS never changes the CVSS severity)
+  - "KEV"            — the CVE is in the cached CISA KEV catalog: a
+                        separate actively-exploited fact, locked HIGH,
+                        ordered before the base CVE finding
+  - "enrichment_error" — KEV/EPSS data exists but is malformed/expired/
+                        failed. Reported as an INFO lookup-error, NOT a
+                        coverage gap: enrichment is optional, so this is
+                        scored INFO rather than failing closed.
   - "supply chain"   — OUTDATED (here) / STALE (from vsac.slopsquat)
   - "slopsquatting"  — not-found / newly-registered / sloppy-name signals,
                         from vsac.slopsquat plus the not-found check below
@@ -47,13 +55,18 @@ from typing import Optional
 from . import cache, cvss, slopsquat
 
 
-def _extract_cve_findings(vulns: list) -> list[dict]:
-    findings = []
+def _extract_cve_findings(vulns: list, kev_entries: Optional[dict] = None,
+                          epss_entries: Optional[dict] = None,
+                          kev_problem: Optional[str] = None,
+                          epss_problem: Optional[str] = None) -> list[dict]:
+    kev_findings: list[dict] = []
+    cve_findings: list[dict] = []
+    shape_findings: list[dict] = []
     seen_cve_ids = set()
 
     for v in vulns:
         if not isinstance(v, dict):
-            findings.append({
+            shape_findings.append({
                 "type": "lookup_error",
                 "detail": "cached OSV entry was an unexpected (non-dict) shape — skipped",
             })
@@ -90,13 +103,86 @@ def _extract_cve_findings(vulns: list) -> list[dict]:
                     if isinstance(event, dict) and "fixed" in event:
                         fixed_ver = event["fixed"]
 
-        findings.append({"type": "CVE", "id": cve_id, "severity": severity, "fixed": fixed_ver})
-    return findings
+        # Enrichment is looked up ONLY when the caller supplied cache
+        # mappings (scan_one_package always does; a bare library call to
+        # this helper stays pure). Unusable enrichment is remembered and
+        # reported once per package scan below -- never silently read as
+        # a miss.
+        kev_record, kev_reason = (
+            cache.lookup_kev(cve_id, entries=kev_entries)
+            if kev_entries is not None else (None, None)
+        )
+        epss_entry, epss_reason = (
+            cache.lookup_epss(cve_id, entries=epss_entries)
+            if epss_entries is not None else (None, None)
+        )
+        if kev_reason and kev_problem is None:
+            kev_problem = kev_reason
+        if epss_reason and epss_problem is None:
+            epss_problem = epss_reason
+
+        # KEV first: an actively-exploited CVE outranks its CVSS bucket for
+        # attention/ordering. It is a SEPARATE finding -- the CVE's own
+        # CVSS-derived severity is never rewritten or multiplied by it.
+        if kev_record is not None:
+            added = kev_record.get("date_added")
+            kev_findings.append({
+                "type": "KEV",
+                "id": cve_id,
+                "severity": "high",
+                "source": "CISA KEV",
+                "detail": (
+                    f"{cve_id} is in CISA's Known Exploited Vulnerabilities catalog"
+                    + (f" (added {added})" if added else "")
+                ),
+            })
+
+        cve_finding = {"type": "CVE", "id": cve_id, "severity": severity, "fixed": fixed_ver}
+        if kev_record is not None:
+            cve_finding["kev"] = True
+        if epss_entry is not None:
+            # EPSS rides alongside CVSS as its own probability signal --
+            # never folded into the CVSS score or the severity bucket.
+            cve_finding["epss"] = epss_entry["epss"]
+            cve_finding["epss_percentile"] = epss_entry.get("percentile")
+            cve_finding["epss_source"] = "FIRST.org EPSS"
+            if epss_entry.get("score_date"):
+                cve_finding["epss_date"] = epss_entry["score_date"]
+        cve_findings.append(cve_finding)
+
+    # An existing-but-unusable enrichment entry means "we don't know",
+    # never "not in KEV"/"EPSS 0". INFO is deliberate: enrichment is
+    # optional, so it must not fail the default gate like a coverage gap,
+    # but it stays visible and can gate at --gate INFO.
+    problems = []
+    if kev_problem is not None:
+        problems.append({
+            "type": "enrichment_error",
+            "id": "KEV",
+            "source": "CISA KEV",
+            "detail": f"KEV enrichment is unavailable: {kev_problem}",
+        })
+    if epss_problem is not None:
+        problems.append({
+            "type": "enrichment_error",
+            "id": "EPSS",
+            "source": "FIRST.org EPSS",
+            "detail": f"EPSS enrichment is unavailable: {epss_problem}",
+        })
+    # KEV signals first (active exploitation outranks a CVSS bucket for
+    # ordering), then the base CVE findings carrying EPSS metadata, then
+    # shape problems. Enrichment problems are per package scan -- at most
+    # one per source here -- not one global finding per refresh run.
+    return kev_findings + cve_findings + shape_findings + problems
 
 
 def scan_one_package(name: str, version: Optional[str], ecosystem: str = "PyPI",
                       cache_dir=cache.DEFAULT_CACHE_DIR,
-                      entries: Optional[dict] = None) -> dict:
+                      entries: Optional[dict] = None,
+                      kev_entries: Optional[dict] = None,
+                      epss_entries: Optional[dict] = None,
+                      kev_problem: Optional[str] = None,
+                      epss_problem: Optional[str] = None) -> dict:
     """
     Pure, cache-only evaluation of a single package. No network I/O.
 
@@ -107,6 +193,9 @@ def scan_one_package(name: str, version: Optional[str], ecosystem: str = "PyPI",
 
     `entries` is the already-loaded ecosystem cache from scan_packages;
     when omitted the file is read once for this lookup (library use).
+    `kev_entries`/`epss_entries` are the already-loaded enrichment caches;
+    when omitted they are read lazily, and only if there are CVEs to
+    enrich (an empty cache is "no extra signal", never a coverage gap).
     """
     entry, cache_error = cache.lookup(name, version, ecosystem=ecosystem,
                                       cache_dir=cache_dir, entries=entries)
@@ -157,7 +246,17 @@ def scan_one_package(name: str, version: Optional[str], ecosystem: str = "PyPI",
             "unpinned": True,
         })
     else:
-        findings.extend(_extract_cve_findings(entry.get("osv_vulns") or []))
+        vulns = entry.get("osv_vulns") or []
+        if vulns and kev_entries is None:
+            kev_entries, load_problem = cache.load_enrichment_cache("KEV", cache_dir)
+            kev_problem = kev_problem or load_problem
+        if vulns and epss_entries is None:
+            epss_entries, load_problem = cache.load_enrichment_cache("EPSS", cache_dir)
+            epss_problem = epss_problem or load_problem
+        findings.extend(_extract_cve_findings(vulns, kev_entries=kev_entries,
+                                              epss_entries=epss_entries,
+                                              kev_problem=kev_problem,
+                                              epss_problem=epss_problem))
 
     meta = entry.get("registry_meta")
     registry_status = entry.get("registry_status")
@@ -191,12 +290,17 @@ def scan_one_package(name: str, version: Optional[str], ecosystem: str = "PyPI",
 def scan_packages(packages: list[tuple[str, Optional[str]]], ecosystem: str = "PyPI",
                    cache_dir=cache.DEFAULT_CACHE_DIR) -> list[dict]:
     """
-    Pure sequential loop over one ecosystem. The cache file is loaded
-    ONCE for the whole run (not re-read per package) and passed through.
+    Pure sequential loop over one ecosystem. The package cache and both
+    enrichment caches are loaded ONCE for the whole run (not re-read per
+    package) and passed through.
     """
     entries = cache.load_ecosystem_cache(ecosystem, cache_dir)
+    kev_entries, kev_problem = cache.load_enrichment_cache("KEV", cache_dir)
+    epss_entries, epss_problem = cache.load_enrichment_cache("EPSS", cache_dir)
     return [scan_one_package(name, version, ecosystem=ecosystem,
-                             cache_dir=cache_dir, entries=entries)
+                             cache_dir=cache_dir, entries=entries,
+                             kev_entries=kev_entries, epss_entries=epss_entries,
+                             kev_problem=kev_problem, epss_problem=epss_problem)
             for name, version in packages]
 
 

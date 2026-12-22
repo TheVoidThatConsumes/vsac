@@ -148,11 +148,13 @@ for PyPI's naive timestamps instead of leaving the comparison broken.
    parsing logic. (`parsers.py` module docstring.)
 2. The UTC fix in §8. (`slopsquat.py` `days_since`.)
 
-## 10. Not implemented (future scope)
+## 10. Digest tier: partially implemented
 
-The digest tier is not implemented. When it ships, it is the second
-place allowed to touch the network (`refresh.py` module docstring names
-it as such).
+KEV + EPSS enrichment is implemented (§16). OSSF Malicious Packages
+correlation, composite risk scoring, and `--explain-score` are still
+future scope. The digest tier's fetches live in `refresh.py`, the same
+network-only module as OSV/registry (the module docstring names the
+digest tier as the other allowed network site).
 
 ## 11. SBOM generation (`vsac sbom`)
 
@@ -243,14 +245,15 @@ The on-disk cache is a versioned document
 
 ## 14. Refresh failure exit code
 
-`vsac refresh` exits `1` when any OSV or registry fetch failed (after
-retries) — partial failure included, not just total failure. The cache is
-then incomplete for that run and a zero exit would claim a clean refresh
-that did not happen. The failures are still written to the cache so the
-next scan reports them as lookup-error findings (MEDIUM; use
-`--gate MEDIUM` if those should fail the scan too). A manifest with
-nothing to refresh exits `2` (same "No packages found" usage error as
-scan), and a declined manifest is also `2`.
+`vsac refresh` exits `1` when any OSV, registry, KEV, or EPSS fetch failed
+(after retries) — partial failure included, not just total failure. The
+cache is then incomplete for that run and a zero exit would claim a clean
+refresh that did not happen. The failures are still written to the cache so
+the next scan reports them as lookup-error findings (MEDIUM for OSV/
+registry, INFO for optional enrichment; use `--gate MEDIUM`/`--gate INFO`
+if those should fail the scan too). A manifest with nothing to refresh
+exits `2` (same "No packages found" usage error as scan), and a declined
+manifest is also `2`.
 
 - Enforcing sites: `refresh.py` (summary counts), `cli.py` (`cmd_refresh`).
 
@@ -272,3 +275,63 @@ version via `importlib.metadata.version()`.
 
 - Enforcing sites: `parsers.py` (`resolve_installed_version`), `cli.py`
   (`_resolve_installed_versions`, `_detect_targets`, `--no-resolve-installed`).
+
+## 16. KEV and EPSS are separate enrichment signals (VS-I2)
+
+KEV (CISA Known Exploited Vulnerabilities) and EPSS (FIRST.org Exploit
+Prediction Scoring System) enrich CVEs already discovered through OSV.
+They are separate signals with separate provenance and are **never
+multiplied with CVSS or with each other**:
+
+- **KEV is a fact, not a score.** A CVE present in the cached KEV catalog
+  emits its own finding (`type: "KEV"`, category `actively-exploited`,
+  locked severity **HIGH**, `source: "CISA KEV"`). It is ordered before
+  the base CVE finding. It never rewrites the CVE's CVSS-derived severity
+  or score.
+- **EPSS is a probability.** A cached EPSS score is attached to the CVE
+  finding as metadata (`epss`, `epss_percentile`, `epss_source`,
+  `epss_date`) with its own provenance. It is informational: it does not
+  change the CVSS score or the severity bucket.
+- **KEV takes precedence for attention/ordering**, but both signals can
+  coexist on one CVE; neither is folded into the other.
+
+Cache and failure semantics:
+
+- Enrichment lives in separate versioned documents beside the package
+  caches: `<cache_root>/KEV.json` (the whole catalog as one entry, since
+  it is one fetch) and `<cache_root>/EPSS.json` (one entry per CVE). They
+  reuse the same `format_version` wrapper, `fetched_at` stamp,
+  `MAX_ENTRY_AGE_DAYS` expiry, and locked/atomic writes as §12.
+- An entry that is malformed, expired, or records a failed fetch -- or a
+  corrupt/unreadable/newer-format enrichment file -- is **never** read as
+  "not in KEV" or "EPSS 0". Scan reports it as an `enrichment_error` →
+  `lookup-error` finding at **INFO**, scored (not `non_scored`):
+  enrichment is optional, so it must not fail closed like a coverage gap,
+  but it stays visible and can gate at `--gate INFO`.
+- **Missing KEV/EPSS data is not a coverage gap.** §3's coverage-gap is a
+  package-cache-completeness concept; enrichment is optional and its
+  absence simply means no extra signal.
+- A KEV/EPSS fetch failure still makes `vsac refresh` exit `1` (§14) and
+  is recorded in the enrichment cache. When a still-fresh KEV catalog
+  exists, it is preserved (including its original `fetched_at`, so the max
+  age keeps applying) and the failure is recorded in `last_error`; scan
+  then keeps the KEV signal AND reports the error. The catalog is fetched
+  once per `vsac refresh` run, not once per target in a polyglot repo.
+
+Known limitations (documented, not silently ignored):
+
+- **Multi-CVE alias asymmetry:** one OSV advisory can alias several CVE
+  ids. Refresh fetches KEV/EPSS for every alias, while scan dedupes on the
+  first CVE id it reports, so enrichment for the unreported aliases is
+  simply unused.
+- **Error granularity:** `enrichment_error` findings are emitted per
+  package scan (at most one per source), not as one global finding per
+  refresh run.
+- **No EPSS pruning:** `EPSS.json` keeps one entry per CVE ever queried;
+  old entries are never removed (they expire individually instead).
+
+- Enforcing sites: `refresh.py` (`_fetch_kev`, `_fetch_epss`,
+  `refresh_enrichment`), `cache.py` (`lookup_kev`, `lookup_epss`,
+  `put_enrichment_entries`, `_freshness_error`), `scan.py`
+  (`_extract_cve_findings`), `schema.py` (`_CATEGORY_MAP`,
+  `_severity_for`).

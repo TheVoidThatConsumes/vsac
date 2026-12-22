@@ -11,7 +11,7 @@ from pathlib import Path
 import jsonschema
 import pytest
 
-from vsac import cli
+from vsac import cache, cli
 from tests.support import make_entry, vuln, write_cache
 
 FIXTURES = Path(__file__).parent / "fixtures"
@@ -37,6 +37,13 @@ def _full_report(tmp_path: Path) -> dict:
     ]) + "\n")
 
     cache_dir = tmp_path / "cache"
+    # Enrichment for the vuln-pkg CVE: KEV (actively exploited) + EPSS.
+    cache.put_enrichment_entries("KEV", [(cache.KEV_CATALOG_KEY, {
+        "status": "ok", "cves": {"CVE-2024-0001": {"date_added": "2024-01-01"}},
+    })], cache_dir=cache_dir)
+    cache.put_enrichment_entries("EPSS", [("CVE-2024-0001", {
+        "status": "ok", "epss": 0.5, "percentile": 0.9,
+    })], cache_dir=cache_dir)
     write_cache(cache_dir, "PyPI", {
         "vuln-pkg@1.0.0": make_entry("vuln-pkg", "1.0.0", osv_vulns=[vuln()]),
         "outdated-pkg@1.0.0": make_entry("outdated-pkg", "1.0.0",
@@ -64,8 +71,8 @@ def test_vs14_all_emitted_categories_are_registered(tmp_path):
     report = _full_report(tmp_path)
     emitted = {f["category"] for f in report["findings"]}
     assert emitted == {
-        "known-vulnerability", "dependency-outdated", "dependency-stale",
-        "slopsquatting", "lookup-error", "coverage-gap",
+        "known-vulnerability", "actively-exploited", "dependency-outdated",
+        "dependency-stale", "slopsquatting", "lookup-error", "coverage-gap",
     }
     assert emitted <= CATEGORIES
 

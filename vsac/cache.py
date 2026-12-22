@@ -58,6 +58,15 @@ a sibling .lock file for the whole read-modify-write, and the JSON file is
 replaced atomically via temp-file-and-rename. Concurrent `vsac refresh`
 runs therefore merge instead of clobbering each other, and a crash mid-write
 can never truncate the cache.
+
+Enrichment caches (KEV.json, EPSS.json) are separate documents under the
+same root, sharing the versioned wrapper, freshness limit, and locked/
+atomic writes. They are keyed by CVE, not by package, so they never
+participate in the package-cache coverage-gap logic: a missing enrichment
+entry is "no extra signal", while a malformed/expired/failed entry -- or an
+unreadable/corrupt enrichment file -- is an explicit reason string that
+scan reports as an INFO lookup-error rather than reading it as "not
+exploited" or a zero EPSS score.
 """
 
 from __future__ import annotations
@@ -98,10 +107,32 @@ _VALID_OSV_STATUS = {"ok", "error", "unpinned"}
 _VALID_REGISTRY_STATUS = {"ok", "not_found", "error"}
 _REQUIRED_ENTRY_FIELDS = ("fetched_at", "osv_status", "registry_status")
 
+# Enrichment caches (KEV / EPSS) are separate documents beside the
+# per-ecosystem package caches: they describe CVEs, not packages, so they
+# cannot live in PyPI.json/npm.json/rust.json without polluting the
+# package-keyed namespace. They reuse the same versioned document wrapper,
+# freshness limit, and atomic/locked writes.
+_ENRICHMENT_FILENAMES = {"KEV": "KEV.json", "EPSS": "EPSS.json"}
+_VALID_KEV_STATUS = {"ok", "error"}
+# "not_found" is a real answer from EPSS (no score for this CVE), not a
+# failure: it is cached so a later scan does not pretend it was never asked,
+# but it produces no signal.
+_VALID_EPSS_STATUS = {"ok", "not_found", "error"}
+# The KEV catalog is one fetch, so it is cached as one entry rather than
+# thousands of per-CVE entries -- either the whole catalog is fresh or it
+# is not. EPSS is per-CVE and is keyed by CVE id.
+KEV_CATALOG_KEY = "catalog"
+
 
 def _cache_file(ecosystem: str, cache_dir: Path = DEFAULT_CACHE_DIR) -> Path:
     filename = _ECOSYSTEM_FILENAMES.get(ecosystem, f"{ecosystem}.json")
     return Path(cache_dir) / filename
+
+
+def _enrichment_file(kind: str, cache_dir: Path = DEFAULT_CACHE_DIR) -> Path:
+    if kind not in _ENRICHMENT_FILENAMES:
+        raise ValueError(f"Unknown enrichment cache: {kind}")
+    return Path(cache_dir) / _ENRICHMENT_FILENAMES[kind]
 
 
 def normalize_name(name: str, ecosystem: str = "PyPI") -> str:
@@ -121,33 +152,59 @@ def _cache_key(name: str, version: Optional[str], ecosystem: str = "PyPI") -> st
     return f"{normalize_name(name, ecosystem)}@{version if version else 'None'}"
 
 
-def _load_path(path: Path) -> dict:
-    """Read one cache document and return its entries mapping (raw, unvalidated)."""
+# Canonical CVE id shape, shared by KEV cache validation and the EPSS URL
+# builder (refresh.py). ASCII digits only, and \Z (not $) so a trailing
+# newline can never sneak through.
+CVE_ID_RE = re.compile(r"^CVE-[0-9]{4}-[0-9]{4,}\Z")
+
+
+def is_cve_id(value: object) -> bool:
+    return isinstance(value, str) and CVE_ID_RE.match(value) is not None
+
+
+def _read_document(path: Path) -> tuple[dict, Optional[str]]:
+    """
+    Read one cache document.
+
+    Returns (entries, problem): problem is None when the file is absent
+    (nothing cached yet) or perfectly readable, otherwise a human-readable
+    reason. Callers that treat "unusable" differently from "absent" (the
+    enrichment caches) must use the reason; the package cache keeps its
+    fail-closed coverage-gap behavior via _load_path().
+    """
     if not path.exists():
-        return {}
+        return {}, None
     try:
         raw = path.read_text(encoding="utf-8-sig")
         doc = json.loads(raw)
-    except (OSError, json.JSONDecodeError, UnicodeDecodeError):
-        # A corrupt cache file is treated identically to a missing one:
-        # every lookup against it becomes a coverage-gap, fail-closed,
-        # never a crash and never a silent "assume empty is fine."
-        return {}
+    except (OSError, json.JSONDecodeError, UnicodeDecodeError) as exc:
+        return {}, f"cache file {path.name} is unreadable or corrupt ({exc.__class__.__name__})"
 
     if not isinstance(doc, dict):
-        return {}
+        return {}, f"cache file {path.name} is not a JSON object"
     if "format_version" in doc:
         try:
             version = int(doc["format_version"])
         except (TypeError, ValueError):
-            return {}
+            return {}, f"cache file {path.name} has an invalid format_version"
         if version > CACHE_FORMAT_VERSION:
             # Written by a newer VSac: refuse rather than guess at the shape.
-            return {}
+            return {}, (f"cache file {path.name} was written by a newer VSac "
+                        f"(format_version {version} > {CACHE_FORMAT_VERSION})")
         entries = doc.get("entries")
-        return entries if isinstance(entries, dict) else {}
+        if not isinstance(entries, dict):
+            return {}, f"cache file {path.name} has no entries object"
+        return entries, None
     # Legacy v1: the file was the flat entries mapping itself.
-    return doc
+    return doc, None
+
+
+def _load_path(path: Path) -> dict:
+    """Read one cache document and return its entries mapping (raw, unvalidated)."""
+    # A corrupt cache file is treated identically to a missing one by the
+    # package cache: every lookup against it becomes a coverage-gap,
+    # fail-closed, never a crash and never a silent "assume empty is fine."
+    return _read_document(path)[0]
 
 
 def load_ecosystem_cache(ecosystem: str, cache_dir: Path = DEFAULT_CACHE_DIR) -> dict:
@@ -284,24 +341,36 @@ def _validate_entry(entry: object, key: str, ecosystem: str) -> tuple[Optional[d
         return None, (f"cache entry {key} claims version {cached_version!r} -- "
                       f"refusing mismatched identity")
 
+    reason = _freshness_error(entry, key)
+    if reason:
+        return None, reason
+
+    return entry, None
+
+
+def _freshness_error(entry: dict, key: str) -> Optional[str]:
+    """
+    Shared fetched_at/max-age validation for package and enrichment cache
+    entries. An entry is a snapshot, not a permanent fact: expired or
+    future-dated data must never be read as current.
+    """
     fetched_at = entry.get("fetched_at")
     try:
         fetched = datetime.fromisoformat(str(fetched_at).replace("Z", "+00:00"))
     except (TypeError, ValueError):
-        return None, f"cache entry {key} has an unparseable fetched_at {fetched_at!r}"
+        return f"cache entry {key} has an unparseable fetched_at {fetched_at!r}"
     if fetched.tzinfo is None:
         fetched = fetched.replace(tzinfo=timezone.utc)
 
     age = datetime.now(timezone.utc) - fetched
     if age < -timedelta(days=1):
-        return None, f"cache entry {key} was fetched in the future ({fetched_at})"
+        return f"cache entry {key} was fetched in the future ({fetched_at})"
     if age > timedelta(days=MAX_ENTRY_AGE_DAYS):
-        return None, (
+        return (
             f"cache entry {key} is {age.days} days old "
             f"(max {MAX_ENTRY_AGE_DAYS}) -- run 'vsac refresh' again"
         )
-
-    return entry, None
+    return None
 
 
 def lookup(name: str, version: Optional[str], ecosystem: str = "PyPI",
@@ -340,6 +409,182 @@ def get_entry(name: str, version: Optional[str], ecosystem: str = "PyPI",
     entry, _reason = lookup(name, version, ecosystem=ecosystem,
                             cache_dir=cache_dir, entries=entries)
     return entry
+
+
+# --------------------------------------------------------------- enrichment
+#
+# KEV/EPSS are optional enrichment for CVEs discovered in the package cache.
+# They are deliberately NOT package entries: a CVE can appear under many
+# packages, and a missing enrichment entry means "no extra signal", not
+# "this package was never assessed" -- so these lookups never produce a
+# coverage-gap. Unusable (malformed/expired/failed) enrichment data is still
+# reported by scan.py as an INFO lookup-error rather than silently ignored.
+
+
+def load_enrichment_cache(kind: str, cache_dir: Path = DEFAULT_CACHE_DIR) -> tuple[dict, Optional[str]]:
+    """
+    Return (entries, problem) for one enrichment source. problem is None
+    when the file is absent or readable; a corrupt file, a newer format, or
+    a missing entries object yields a reason instead of silently looking
+    like "no enrichment data" (which would read as "not in KEV").
+    """
+    return _read_document(_enrichment_file(kind, cache_dir))
+
+
+def _validate_kev_catalog(entry: object, key: str) -> tuple[Optional[dict], Optional[str]]:
+    """Return (catalog, None) if usable, else (None, human-readable reason)."""
+    if not isinstance(entry, dict):
+        return None, f"KEV cache entry {key} is not a JSON object"
+
+    reason = _freshness_error(entry, key)
+    if reason:
+        return None, reason
+
+    status = entry.get("status")
+    if status not in _VALID_KEV_STATUS:
+        return None, f"KEV cache entry {key} has an unknown status {status!r}"
+    if status != "ok":
+        detail = entry.get("detail") or "fetch failed"
+        return None, f"KEV catalog refresh failed: {detail}"
+
+    cves = entry.get("cves")
+    if not isinstance(cves, dict):
+        return None, f"KEV cache entry {key} has no usable CVE mapping"
+    for cve, record in cves.items():
+        if not is_cve_id(cve):
+            return None, f"KEV cache entry {key} has an invalid CVE id {cve!r}"
+        if not isinstance(record, dict):
+            return None, f"KEV cache entry {key} has a non-object record for {cve}"
+
+    last_error = entry.get("last_error")
+    if last_error is not None and not isinstance(last_error, dict):
+        return None, f"KEV cache entry {key} has a malformed last_error"
+    return entry, None
+
+
+def _validate_epss_entry(entry: object, key: str) -> tuple[Optional[dict], Optional[str]]:
+    """Return (entry, None) if usable, else (None, human-readable reason)."""
+    if not isinstance(entry, dict):
+        return None, f"EPSS cache entry {key} is not a JSON object"
+
+    reason = _freshness_error(entry, key)
+    if reason:
+        return None, reason
+
+    status = entry.get("status")
+    if status not in _VALID_EPSS_STATUS:
+        return None, f"EPSS cache entry {key} has an unknown status {status!r}"
+    if status == "not_found":
+        return entry, None
+    if status != "ok":
+        detail = entry.get("detail") or "fetch failed"
+        return None, f"EPSS refresh failed for {key}: {detail}"
+
+    score = entry.get("epss")
+    if isinstance(score, bool) or not isinstance(score, (int, float)) or not 0.0 <= score <= 1.0:
+        return None, f"EPSS cache entry {key} has an invalid epss score {score!r}"
+    percentile = entry.get("percentile")
+    if percentile is not None and (
+        isinstance(percentile, bool)
+        or not isinstance(percentile, (int, float))
+        or not 0.0 <= percentile <= 1.0
+    ):
+        return None, f"EPSS cache entry {key} has an invalid percentile {percentile!r}"
+    return entry, None
+
+
+def lookup_kev(cve: str, cache_dir: Path = DEFAULT_CACHE_DIR,
+               entries: Optional[dict] = None) -> tuple[Optional[dict], Optional[str]]:
+    """
+    Look up one CVE in the cached CISA KEV catalog.
+
+    Returns:
+      (record, None)  -- the CVE is in KEV (a real hit)
+      (None, None)    -- no KEV cache, or a usable catalog that does not
+                         list this CVE (a real miss)
+      (record|None, reason) -- catalog data exists but is malformed/expired/
+                         failed (or its last refresh failed while a still-fresh
+                         catalog was preserved). Membership from the preserved
+                         catalog is still returned, but the reason must be
+                         reported: never read unusable data as a miss.
+    """
+    if entries is None:
+        data, problem = load_enrichment_cache("KEV", cache_dir)
+        if problem:
+            return None, problem
+    else:
+        data = entries
+    if KEV_CATALOG_KEY not in data:
+        return None, None
+    catalog, reason = _validate_kev_catalog(data[KEV_CATALOG_KEY], KEV_CATALOG_KEY)
+    if reason:
+        return None, reason
+
+    warning = None
+    last_error = catalog.get("last_error")
+    if isinstance(last_error, dict):
+        detail = last_error.get("detail") or "fetch failed"
+        at = last_error.get("at")
+        warning = f"last KEV refresh failed: {detail}" + (f" ({at})" if at else "")
+
+    record = catalog["cves"].get(cve)
+    return (record, warning) if record is not None else (None, warning)
+
+
+def get_kev_catalog(cache_dir: Path = DEFAULT_CACHE_DIR) -> tuple[Optional[dict], Optional[str]]:
+    """
+    Return the usable cached KEV catalog entry, (None, None) when nothing is
+    cached, or (None, reason) when it exists but cannot be trusted.
+    """
+    data, problem = load_enrichment_cache("KEV", cache_dir)
+    if problem:
+        return None, problem
+    if KEV_CATALOG_KEY not in data:
+        return None, None
+    return _validate_kev_catalog(data[KEV_CATALOG_KEY], KEV_CATALOG_KEY)
+
+
+def lookup_epss(cve: str, cache_dir: Path = DEFAULT_CACHE_DIR,
+                entries: Optional[dict] = None) -> tuple[Optional[dict], Optional[str]]:
+    """
+    Look up one CVE's cached EPSS score.
+
+    Returns (entry, None) on a hit, (None, None) when no EPSS data exists
+    (optional enrichment -- not a coverage gap), and (None, reason) when an
+    entry exists but is malformed/expired/failed (never read as a zero score).
+    """
+    if entries is None:
+        data, problem = load_enrichment_cache("EPSS", cache_dir)
+        if problem:
+            return None, problem
+    else:
+        data = entries
+    if cve not in data:
+        return None, None
+    entry, reason = _validate_epss_entry(data[cve], cve)
+    if reason:
+        return None, reason
+    if entry.get("status") == "not_found":
+        return None, None
+    return entry, None
+
+
+def put_enrichment_entries(kind: str, entries: list[tuple[str, dict]],
+                           cache_dir: Path = DEFAULT_CACHE_DIR) -> None:
+    """
+    Batch-write enrichment entries under the same lock + atomic rename as
+    the package cache. Each entry gets a fetched_at stamp (unless it
+    already carries one, which only tests/backfills do).
+    """
+    path = _enrichment_file(kind, cache_dir)
+    now = datetime.now(timezone.utc).isoformat()
+    with _exclusive_lock(path):
+        data = _load_path(path)
+        for key, entry in entries:
+            entry = dict(entry)
+            entry.setdefault("fetched_at", now)
+            data[key] = entry
+        _write_entries(path, data)
 
 
 def _atomic_write(path: Path, text: str) -> None:

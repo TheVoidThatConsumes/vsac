@@ -9,20 +9,27 @@ coverage-gap) that don't match the envelope's required
 id/severity/category/title/location shape. This module is the only
 place that boundary gets crossed.
 
-The four advisory category slugs below are registered in the controller's
-categories.json (dependency-outdated, dependency-stale, lookup-error,
-coverage-gap) -- locked, see DECISIONS.md.
+The advisory category slugs below are registered in the controller's
+categories.json (known-vulnerability, actively-exploited, dependency-
+outdated, dependency-stale, lookup-error, coverage-gap) -- locked, see
+DECISIONS.md.
 
 SEVERITY ON ADVISORY FINDINGS: known-vulnerability derives its severity
-straight from cached OSV data. The other four categories have no CVE
-data to derive severity from, so they use the locked default-severity
-table below (see DECISIONS.md for rationale on each choice):
+straight from cached OSV data. actively-exploited (KEV) is locked HIGH: it
+is a fact independent of the CVE's CVSS bucket. The remaining categories
+have no CVE data to derive severity from, so they use the locked
+default-severity table below (see DECISIONS.md for rationale on each
+choice):
 
     slopsquatting          HIGH    (active-attack pattern, not hygiene)
     dependency-outdated    LOW     (fixed version exists, no active exploit)
     dependency-stale       INFO    (hygiene signal, not security)
     lookup-error           MEDIUM  (blocks real assessment, shouldn't be noise)
     coverage-gap           INFO    (explicitly excluded from severity scale)
+
+Enrichment errors (KEV/EPSS unusable) map to lookup-error but are
+special-cased to INFO: enrichment is optional, so they must not fail
+closed like a coverage gap.
 
 Do not let a future refactor read severity="INFO" on coverage-gap as
 "this is a low-priority finding" -- it means "this finding doesn't
@@ -41,20 +48,24 @@ ID_PREFIX = "VS"
 # category slug for each internal finding "type" + optional "id" subtype.
 _CATEGORY_MAP = {
     ("CVE", None): "known-vulnerability",
+    ("KEV", None): "actively-exploited",
     ("supply chain", "OUTDATED"): "dependency-outdated",
     ("supply chain", "STALE"): "dependency-stale",
     ("slopsquatting", None): "slopsquatting",
     ("lookup_error", None): "lookup-error",
+    ("enrichment_error", None): "lookup-error",
     ("coverage-gap", None): "coverage-gap",
 }
 
 # short code used in the id's middle segment, e.g. VS-CVE-001
 _ID_CODE_MAP = {
     ("CVE", None): "CVE",
+    ("KEV", None): "KEV",
     ("supply chain", "OUTDATED"): "OUTDATED",
     ("supply chain", "STALE"): "STALE",
     ("slopsquatting", None): "SLOP",
     ("lookup_error", None): "LOOKUP",
+    ("enrichment_error", None): "ENRICH",
     ("coverage-gap", None): "GAP",
 }
 
@@ -107,6 +118,14 @@ def _severity_for(finding: dict) -> str:
     """
     if finding["type"] == "CVE":
         return _SEVERITY_MAP.get(finding.get("severity", "unknown"), "INFO")
+    if finding["type"] == "KEV":
+        # KEV presence is an actively-exploited fact, not a CVSS bucket:
+        # locked HIGH (see DECISIONS.md), independent of the CVE's score.
+        return "HIGH"
+    if finding["type"] == "enrichment_error":
+        # Optional enrichment is unusable. INFO keeps it visible without
+        # failing the default gate -- it is not a coverage gap.
+        return "INFO"
     category = _category_for(finding)
     return _ADVISORY_SEVERITY.get(category, "INFO")
 
@@ -148,6 +167,10 @@ def _title_for(finding: dict, name: str, version: Optional[str]) -> str:
     pkg = f"{name}=={version}" if version else name
     if finding["type"] == "CVE":
         return f"{finding.get('id', 'CVE')} in {pkg}"
+    if finding["type"] == "KEV":
+        return f"{finding.get('id', 'CVE')} in {pkg} is actively exploited (CISA KEV)"
+    if finding["type"] == "enrichment_error":
+        return f"{finding.get('id', 'enrichment')} enrichment data unavailable for {pkg}"
     if finding["type"] == "supply chain":
         sub = finding.get("id", "")
         if sub == "OUTDATED":
@@ -212,10 +235,17 @@ def to_findings(scan_results: list[dict], ecosystem: str = "PyPI") -> list[dict]
             }
             # `cve` is a CVE identifier, nothing else: OUTDATED/STALE's
             # internal subtype id must never leak into this field.
-            if f.get("type") == "CVE":
+            if f.get("type") in ("CVE", "KEV"):
                 envelope_finding["cve"] = f.get("id")
             if f.get("fixed"):
                 envelope_finding["fixed"] = f["fixed"]
+            if f.get("source"):
+                envelope_finding["source"] = f["source"]
+            # EPSS rides alongside the CVE finding as its own signal;
+            # these fields never replace or rescale the CVSS severity.
+            for key in ("kev", "epss", "epss_percentile", "epss_source", "epss_date"):
+                if key in f:
+                    envelope_finding[key] = f[key]
             if _is_non_scored(f):
                 envelope_finding["non_scored"] = True
             out.append(envelope_finding)

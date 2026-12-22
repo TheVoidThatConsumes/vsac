@@ -19,18 +19,20 @@ def test_vs03_scan_loads_cache_once_per_run(tmp_path, monkeypatch):
     cache_dir = tmp_path / "cache"
     write_cache(cache_dir, "PyPI", {f"pkg{i}@1.0": make_entry(f"pkg{i}", "1.0") for i in range(50)})
 
-    loads = {"n": 0}
+    loads: dict[str, int] = {}
     real_load = cache._load_path
 
     def counting_load(path):
-        loads["n"] += 1
+        loads[Path(path).name] = loads.get(Path(path).name, 0) + 1
         return real_load(path)
 
     monkeypatch.setattr(cache, "_load_path", counting_load)
     packages = [(f"pkg{i}", "1.0") for i in range(50)]
     scan.scan_packages(packages, ecosystem="PyPI", cache_dir=cache_dir)
 
-    assert loads["n"] == 1, "scan must load the cache once per run, not once per package"
+    assert loads["PyPI.json"] == 1, "scan must load the package cache once per run, not once per package"
+    assert loads.get("KEV.json", 0) <= 1
+    assert loads.get("EPSS.json", 0) <= 1
 
 
 def test_vs03_sbom_loads_cache_once_per_run(tmp_path, monkeypatch):

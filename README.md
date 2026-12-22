@@ -3,20 +3,23 @@
 Dependency risk scanner for the [Gossamer Suite](https://github.com/TheVoidThatConsumes/gossamer-suite).
 
 > **Status: early / 0.x.** VSac's local-scan tier (CVE scanning +
-> slopsquatting detection) and SBOM export are implemented and covered by
-> a pytest suite (with CI). **The digest tier (KEV/OSSF correlation,
-> composite risk scoring) and license-compliance checking are not yet
+> slopsquatting detection), SBOM export, and the first digest-tier signals
+> (CISA KEV + EPSS enrichment) are implemented and covered by a pytest
+> suite (with CI). **OSSF Malicious Packages correlation, composite risk
+> scoring/`--explain-score`, and license-compliance checking are not yet
 > implemented.** See [Roadmap](#roadmap) before depending on this for
-> anything beyond CVE/slopsquat scanning and SBOM export.
+> anything beyond CVE/slopsquat scanning, enrichment, and SBOM export.
 
 ## What it does today
 
 - `vsac refresh <target>` — fetches OSV vulnerability data and registry
-  metadata for your project's dependencies into a local cache. The only
-  command that touches the network. Exits `1` if any fetch failed (total
-  or partial; the failures are also recorded in the cache and surface on
-  the next scan), `2` if there is nothing to refresh or the manifest is a
-  usage error.
+  metadata for your project's dependencies into a local cache, plus
+  KEV/EPSS enrichment for any CVEs found (CISA's Known Exploited
+  Vulnerabilities catalog once, EPSS per CVE). The only command that
+  touches the network. Exits `1` if any fetch failed (total or partial;
+  the failures are also recorded in the cache and surface on the next
+  scan), `2` if there is nothing to refresh or the manifest is a usage
+  error.
 - `vsac scan <target> [--json] [--gate SEVERITY]` — evaluates cached
   data and reports findings. **Never makes a network call**, by design —
   see [Design](#design-network-isolation) below.
@@ -32,13 +35,19 @@ Findings cover:
 - **Known CVEs** (via [OSV](https://osv.dev)), with CVSS-derived severity
   (CVSS v3 is scored exactly; v2 is scored exactly; v4 vectors get a
   conservative severity floor rather than being ignored)
+- **Actively exploited CVEs** (CISA KEV), emitted as a separate HIGH
+  finding with category `actively-exploited` and KEV provenance
+- **EPSS probability** (FIRST.org), attached to the CVE finding as its
+  own informational fields (`epss`, `epss_percentile`) with provenance.
+  KEV and EPSS are never multiplied into CVSS or into each other
 - **Outdated / stale dependencies** (advisory signals, not
   vulnerabilities; the OUTDATED signal is currently PyPI-only)
 - **Slopsquatting** — package names matching patterns commonly seen in
   AI-hallucinated dependencies, and newly-registered packages
 - **Lookup/coverage signals** — refresh failures, unusable or expired
   cache entries, unpinned dependencies OSV cannot assess, and packages
-  missing from the cache
+  missing from the cache. Missing KEV/EPSS data is *not* one of these:
+  it is optional enrichment, so it never produces a coverage gap
 
 ## Install
 
@@ -102,12 +111,16 @@ not a finding envelope). See `DECISIONS.md` for the full rationale.
 ## Design: network isolation
 
 `vsac scan` never makes a live network call, full stop — not even to
-OSV. All vulnerability/registry data comes from a local cache, written
-only by the separate `vsac refresh` command. This is deliberate and
-tested: plain `import vsac` does not load `requests` at all; it's only
-pulled in when `refresh` is explicitly invoked. Cache entries are
-versioned, validated on read, and expire after 30 days (a refresh is
-required rather than silently trusting stale data).
+OSV, CISA, or FIRST.org. All vulnerability, registry, and KEV/EPSS data
+comes from a local cache, written only by the separate `vsac refresh`
+command. This is deliberate and tested: plain `import vsac` does not
+load `requests` at all; it's only pulled in when `refresh` is explicitly
+invoked. Cache entries are versioned, validated on read, and expire
+after 30 days (a refresh is required rather than silently trusting
+stale data). Enrichment lives in its own `KEV.json`/`EPSS.json` cache
+documents under the same rules; an expired or malformed enrichment entry
+is reported as an INFO lookup-error, never read as "not exploited" or
+"EPSS 0".
 
 ## Development
 
@@ -127,8 +140,9 @@ Per the Gossamer Suite's design ledger, in order:
 1. ~~Local CVE scanning (OSV-derived local cache)~~ done
 2. ~~Slopsquatting detection~~ done
 3. ~~SBOM generation (CycloneDX 1.7 / SPDX 2.3)~~ done
-4. Digest tier: CISA KEV + OSSF Malicious Packages correlation,
-   composite risk scoring, `--explain-score`
+4. Digest tier: ~~CISA KEV + EPSS enrichment~~ done; OSSF Malicious
+   Packages correlation, composite risk scoring, `--explain-score`
+   still pending
 5. License compliance (advisory-only)
 
 ## Credit
