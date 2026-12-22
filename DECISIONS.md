@@ -46,9 +46,9 @@ Locked, not up for re-litigation as "just treat it like an error":
   controller's fail-closed gate treats it correctly. Consumers key off
   `non_scored`, never off the INFO value.
 
-- Enforcing sites: `scan.py` (module docstring, `exit_code_for`),
-  `schema.py` (`_is_non_scored`, `_severity_for`), `cli.py` (exit 1 on
-  any coverage-gap regardless of `--gate`).
+- Enforcing sites: `scan.py` (module docstring), `schema.py`
+  (`_is_non_scored`, `_severity_for`), `cli.py` (exit 1 on any
+  coverage-gap or non-scored finding regardless of `--gate`).
 
 ## 4. lookup-error: two distinct conditions, two different treatments
 
@@ -62,9 +62,17 @@ Locked, not up for re-litigation as "just treat it like an error":
   `non_scored: true`. The manifest was refused, so no real assessment
   happened — fail closed, like coverage-gap, even though the category is
   different.
+- **Unusable cached data** (entry is malformed, from an incompatible
+  cache format, or older than `MAX_ENTRY_AGE_DAYS`): `lookup_error` with
+  `cache_invalid`, `non_scored: true`. We have data but cannot trust it,
+  so it must never evaluate as clean.
+- **Unpinned dependency** (no exact version): OSV cannot answer a
+  version-specific question. The refresh records `osv_status:
+  "unpinned"` (never a fake `"ok"`), and scan emits a `lookup_error`
+  with `unpinned`, `non_scored: true`.
 
-- Enforcing sites: `schema.py` (`_is_non_scored`), `cli.py`
-  (`_emit_unsupported_manifest`).
+- Enforcing sites: `schema.py` (`_is_non_scored`), `cli.py`,
+  `cache.py` (`_validate_entry`), `refresh.py` (`_fetch_osv`).
 
 ## 5. Manifest-format coverage addendum
 
@@ -100,14 +108,24 @@ category (`schema.py` `_ADVISORY_SEVERITY`):
 
 ## 7. Exit-code contract
 
-- `0` — clean scan.
-- `1` — any severity finding present **or** any coverage-gap **or** a
-  declined manifest. Coverage-gap forces 1 even if the severity scan is
-  clean: cache incompleteness must surface as build-breaking on its own.
+`vsac scan` has a single gate implementation in `cli.py`:
+
+- `--gate {CRITICAL,HIGH,MEDIUM,LOW,INFO}`, default `HIGH`. A scored
+  finding at or above the gate exits `1`.
+- **Non-scored findings always exit `1` regardless of `--gate`**:
+  coverage-gap, declined manifest, unusable/expired cache entry, unpinned
+  dependency. "Could not assess" must never pass a gate.
+- `0` — clean under the selected gate.
+- `1` — a non-scored finding, or a scored finding at/above the gate.
 - `2` — usage/parse error (there is nothing to scan here).
 
-- Enforcing sites: `cli.py` (`cmd_scan` return paths), `scan.py`
-  (`exit_code_for`), README.
+This supersedes the older README wording ("exit 1 on any severity
+finding"): the gate is explicitly configurable, and MEDIUM/LOW/INFO
+findings do not block by default. `vsac refresh` exits `1` when any
+fetch failed (see §13); `vsac sbom` is `0`/`2` only (§11).
+
+- Enforcing sites: `cli.py` (`cmd_scan`, `cmd_refresh`, `--gate`),
+  README.
 
 ## 8. Fail-closed principle
 
@@ -178,3 +196,60 @@ formats:
 - Enforcing sites: `sbom.py` (module docstring, `_purl`, `_cached_license`),
   `cli.py` (`cmd_sbom`), `__init__.py` (sbom imported eagerly — it is
   offline-safe, unlike `refresh`).
+
+## 12. Cache format, validation, expiry, concurrency
+
+The on-disk cache is a versioned document
+(`{"format_version": 2, "entries": {...}}`). Decisions:
+
+- **Versioned.** A reader refuses a newer format rather than guessing at
+  its shape; the legacy unversioned flat mapping is still read as v1.
+- **Validated on read.** An entry missing required fields, carrying an
+  unknown status, or with an unparseable `fetched_at` is NOT clean data:
+  `cache.lookup()` returns a reason and scan emits a non-scored
+  lookup-error (§4).
+- **Expiring.** `MAX_ENTRY_AGE_DAYS = 30`; older entries are unusable and
+  force a refresh. A cache entry is a snapshot, not a permanent fact.
+- **Normalized keys.** PyPI names use PEP 503 (lowercase, `-_.` runs
+  collapsed to `-`); npm/crates names are lowercased (crates also
+  collapses `-`/`_`, per crates.io's own equivalence). One package, one
+  entry.
+- **Atomic + locked writes.** Writers hold an `fcntl` lock on a sibling
+  `.lock` file across load-merge-write and replace the JSON file via
+  temp-file-and-rename. Concurrent refreshes merge; a crash cannot
+  truncate the cache.
+- **Loaded once per run.** `scan_packages` and `build_sbom` parse the
+  cache file once and pass the mapping through; per-package reloading
+  made large repos O(deps × cache-size).
+
+- Enforcing sites: `cache.py` (module docstring, `_validate_entry`,
+  `MAX_ENTRY_AGE_DAYS`, `CACHE_FORMAT_VERSION`, `_exclusive_lock`,
+  `_atomic_write`), `scan.py`, `sbom.py`.
+
+## 13. OSV ecosystem names and unpinned dependencies
+
+- OSV's ecosystem vocabulary is not VSac's. Mapping happens only at the
+  OSV boundary in `refresh.py`: `rust` -> `crates.io`; `PyPI` and `npm`
+  are already spelled the OSV way. Never send the VSac label.
+- A dependency with no exact version cannot be matched against OSV's
+  version ranges. `_fetch_osv` returns status `"unpinned"` without
+  querying (no name-only guess that could be attributed to the wrong
+  version), and the entry records that honestly. Scan turns it into a
+  non-scored lookup-error (§4). Recording `"ok"` with no vulns would be a
+  false clean result, which is forbidden.
+
+- Enforcing sites: `refresh.py` (`_OSV_ECOSYSTEM`, `_fetch_osv`),
+  `scan.py`, `schema.py`.
+
+## 14. Refresh failure exit code
+
+`vsac refresh` exits `1` when any OSV or registry fetch failed (after
+retries) — partial failure included, not just total failure. The cache is
+then incomplete for that run and a zero exit would claim a clean refresh
+that did not happen. The failures are still written to the cache so the
+next scan reports them as lookup-error findings (MEDIUM; use
+`--gate MEDIUM` if those should fail the scan too). A manifest with
+nothing to refresh exits `2` (same "No packages found" usage error as
+scan), and a declined manifest is also `2`.
+
+- Enforcing sites: `refresh.py` (summary counts), `cli.py` (`cmd_refresh`).

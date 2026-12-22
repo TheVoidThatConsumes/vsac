@@ -1,5 +1,5 @@
 """
-vsac/cli.py — CLI wiring for `vsac refresh` and `vsac scan`.
+vsac/cli.py — CLI wiring for `vsac refresh`, `vsac scan`, and `vsac sbom`.
 
 Ties together the layer split: refresh.py (network, cache-writer) ->
 scan.py (pure cache-eval) -> schema.py (envelope translation) -> stdout
@@ -9,13 +9,20 @@ plumbing.
 
 Exit codes (checked in this order):
   2 - usage/parse error (bad file, bad args) - argparse/parsers raise
-  1 - coverage-gap present, OR a CRITICAL/HIGH severity finding present
-  0 - clean scan (only LOW/MEDIUM/INFO findings, no coverage-gap)
+  1 - a non_scored finding (coverage-gap, declined manifest, unusable
+      cache entry, unpinned dependency), OR a finding at/above --gate
+      severity. --gate defaults to HIGH and only governs scored findings;
+      non_scored findings fail closed regardless of --gate.
+  0 - clean scan under the selected gate
 
 `vsac scan` never touches the network -- this file does not import
 `refresh` inside the scan path, only inside the refresh path, so an
 accidental network call from `scan` isn't just a style violation, it's
 structurally absent from the code that runs.
+
+`vsac refresh` exits 1 when any OSV/registry fetch failed (the cache still
+records the failure; the next scan surfaces it). `vsac sbom` exits 0 on
+success / 2 on manifest or usage errors.
 """
 
 from __future__ import annotations
@@ -27,133 +34,263 @@ from pathlib import Path
 from typing import Optional
 
 from . import cache, parsers, sbom, scan, schema
+from ._version import __version__
 
+# The manifest files recognised per ecosystem, in preference order. Used by
+# directory auto-detection (first existing file wins) and by --ecosystem.
 _ECOSYSTEM_FILES = {
-    "PyPI": ("requirements.txt",),
+    "PyPI": ("requirements.txt", "pyproject.toml"),
     "npm": ("package-lock.json", "package.json"),
     "rust": ("Cargo.lock", "Cargo.toml"),
 }
 
+_ECOSYSTEM_ORDER = ("PyPI", "npm", "rust")
 
-def _detect_packages(target: str, ecosystem: Optional[str]) -> tuple[list[tuple[str, Optional[str]]], str]:
+_GATE_RANK = {"INFO": 0, "LOW": 1, "MEDIUM": 2, "HIGH": 3, "CRITICAL": 4}
+_DEFAULT_GATE = "HIGH"
+
+
+def _manifest_for_dir(path: Path, ecosystem: str) -> Optional[Path]:
+    for filename in _ECOSYSTEM_FILES[ecosystem]:
+        candidate = path / filename
+        if candidate.exists():
+            return candidate
+    return None
+
+
+def _ecosystem_for_file(path: Path) -> str:
+    """Dispatch a single file target by its filename, not by assuming requirements.txt."""
+    name = path.name.lower()
+    if name in ("package-lock.json", "package.json"):
+        return "npm"
+    if name in ("cargo.lock", "cargo.toml"):
+        return "rust"
+    if name == "pyproject.toml":
+        return "PyPI"
+    if name.startswith("requirements") or name.endswith((".txt", ".in")):
+        return "PyPI"
+    raise parsers.ParseError(
+        f"Unrecognized dependency file: {path} -- expected requirements*.txt, "
+        f"pyproject.toml, package-lock.json/package.json, or Cargo.lock/Cargo.toml "
+        f"(use --ecosystem to force a parser)"
+    )
+
+
+def _parse_file(path: Path, ecosystem: str) -> list[tuple[str, Optional[str]]]:
+    if ecosystem == "PyPI":
+        if path.name == "pyproject.toml":
+            return parsers.parse_pyproject(path)
+        return parsers.parse_requirements(path)
+    if ecosystem == "npm":
+        return parsers.parse_npm_project(path)
+    if ecosystem == "rust":
+        return parsers.parse_rust_project(path)
+    raise parsers.ParseError(f"Unknown ecosystem: {ecosystem}")
+
+
+def _parse_file_with_notes(path: Path, ecosystem: str) -> tuple[list[tuple[str, Optional[str]]], list[str]]:
+    """Parse a manifest, returning coverage notes for unnameable requirement lines."""
+    if ecosystem == "PyPI" and path.name != "pyproject.toml":
+        return parsers.parse_requirements_with_notes(path)
+    return _parse_file(path, ecosystem), []
+
+
+def _detect_targets(target: str, ecosystem: Optional[str]) -> tuple[list[dict], list[dict]]:
     """
-    Resolve (packages, ecosystem) from a target path. If ecosystem isn't
-    given explicitly, infer it from what's at the target path -- a
-    requirements.txt-shaped file implies PyPI, a directory containing
-    npm/cargo manifests implies those ecosystems.
+    Resolve what to scan from a target path.
+
+    Returns (targets, declined):
+      targets  -- [{"packages", "ecosystem", "source"}, ...], one per
+                  detected manifest. A mixed polyglot repo yields ALL of
+                  its ecosystems, not just the first one matched.
+      declined -- [{"error", "ecosystem", "source"}, ...] for manifests
+                  recognised but deliberately unparsed (Poetry-style
+                  pyproject). These become non-scored lookup-error
+                  findings in scan, and a non-zero exit in refresh/sbom.
+
+    If ecosystem is given explicitly, only that ecosystem is resolved.
     """
     path = Path(target)
+    if not path.exists():
+        raise parsers.ParseError(f"Path not found: {target}")
+
+    targets: list[dict] = []
+    declined: list[dict] = []
+
+    def _attempt(source: Path, eco: str) -> None:
+        try:
+            packages, notes = _parse_file_with_notes(source, eco)
+        except parsers.UnsupportedManifestError as e:
+            declined.append({"error": e, "ecosystem": eco, "source": str(source)})
+        else:
+            # Exact (name, version) duplicates are collapsed here so every
+            # consumer -- scan findings, SBOM components -- sees one entry.
+            targets.append({"packages": parsers.dedupe_packages(packages),
+                            "ecosystem": eco, "source": str(source),
+                            "notes": notes})
 
     if ecosystem:
-        if ecosystem == "PyPI":
-            return parsers.parse_requirements(path), "PyPI"
-        if ecosystem == "npm":
-            return parsers.parse_npm_project(path), "npm"
-        if ecosystem == "rust":
-            return parsers.parse_rust_project(path), "rust"
-        raise parsers.ParseError(f"Unknown ecosystem: {ecosystem}")
+        if path.is_dir():
+            manifest = _manifest_for_dir(path, ecosystem)
+            if manifest is None:
+                looked = ", ".join(_ECOSYSTEM_FILES[ecosystem])
+                raise parsers.ParseError(
+                    f"No {ecosystem} manifest found under {target} (looked for {looked})"
+                )
+            _attempt(manifest, ecosystem)
+        else:
+            _attempt(path, ecosystem)
+    elif path.is_file():
+        _attempt(path, _ecosystem_for_file(path))
+    else:
+        for eco in _ECOSYSTEM_ORDER:
+            manifest = _manifest_for_dir(path, eco)
+            if manifest is not None:
+                _attempt(manifest, eco)
 
-    if path.is_file():
-        return parsers.parse_requirements(path), "PyPI"
-
-    if path.is_dir():
-        if (path / "package-lock.json").exists() or (path / "package.json").exists():
-            return parsers.parse_npm_project(path), "npm"
-        if (path / "Cargo.lock").exists() or (path / "Cargo.toml").exists():
-            return parsers.parse_rust_project(path), "rust"
-        req = path / "requirements.txt"
-        if req.exists():
-            return parsers.parse_requirements(req), "PyPI"
-        pyproject = path / "pyproject.toml"
-        if pyproject.exists():
-            # May raise parsers.UnsupportedManifestError (Poetry-style) --
-            # deliberately NOT caught here. cmd_scan/cmd_refresh handle it
-            # differently from ParseError: ParseError below means "nothing
-            # recognized at all," UnsupportedManifestError means "VSac
-            # knows exactly what this is and is declining to parse it,"
-            # which routes through the --json envelope, not a bare exit 2.
-            return parsers.parse_pyproject(path), "PyPI"
-        raise parsers.ParseError(
-            f"No recognized dependency file found under {target} "
-            f"(looked for requirements.txt, pyproject.toml, package-lock.json/package.json, "
-            f"Cargo.lock/Cargo.toml). Use --ecosystem to force one."
-        )
-
-    raise parsers.ParseError(f"Path not found: {target}")
+    return targets, declined
 
 
 def cmd_refresh(args: argparse.Namespace) -> int:
     from . import refresh  # imported only here -- refresh is the one path allowed to hit the network
 
     try:
-        packages, ecosystem = _detect_packages(args.target, args.ecosystem)
-    except parsers.UnsupportedManifestError as e:
-        # refresh has no --json envelope contract to honor (unlike scan) --
-        # it's a network op with nothing to fetch, so this stays a plain
-        # usage-style failure. Not the case this fix targets; see cmd_scan.
-        print(f"[!] {e}", file=sys.stderr)
-        return 2
+        targets, declined = _detect_targets(args.target, args.ecosystem)
     except parsers.ParseError as e:
         print(f"[!] {e}", file=sys.stderr)
         return 2
 
-    if not packages:
+    for d in declined:
+        # refresh has no --json envelope contract to honor (unlike scan) --
+        # it's a network op with nothing to fetch for this manifest, so this
+        # stays a plain usage-style failure.
+        print(f"[!] {d['error']}", file=sys.stderr)
+
+    if not targets:
         print(f"[!] No packages found in {args.target}", file=sys.stderr)
         return 2
 
     cache_dir = Path(args.cache_dir) if args.cache_dir else cache.DEFAULT_CACHE_DIR
-    print(f"  refreshing {len(packages)} {ecosystem} package(s) -> {cache_dir}")
+    osv_errors = registry_errors = refreshed = unpinned = 0
 
-    result = refresh.refresh_packages(packages, ecosystem=ecosystem, cache_dir=cache_dir)
+    for t in targets:
+        for note in t.get("notes", []):
+            print(f"  [!] {note}", file=sys.stderr)
+        if not t["packages"]:
+            continue
+        print(f"  refreshing {len(t['packages'])} {t['ecosystem']} package(s) "
+              f"from {t['source']} -> {cache_dir}")
+        result = refresh.refresh_packages(t["packages"], ecosystem=t["ecosystem"], cache_dir=cache_dir)
+        refreshed += result["refreshed"]
+        osv_errors += result["osv_errors"]
+        registry_errors += result["registry_errors"]
+        unpinned += result["unpinned"]
 
-    print(f"  refreshed: {result['refreshed']}")
-    if result["osv_errors"] or result["registry_errors"]:
+    print(f"  refreshed: {refreshed}")
+    if unpinned:
+        print(f"  [!] {unpinned} unpinned package(s) -- OSV lookup skipped; "
+              f"pin with == for a real assessment", file=sys.stderr)
+    if osv_errors or registry_errors:
         print(
-            f"  [!] {result['osv_errors']} OSV fetch error(s), "
-            f"{result['registry_errors']} registry fetch error(s) -- "
+            f"  [!] {osv_errors} OSV fetch error(s), "
+            f"{registry_errors} registry fetch error(s) -- "
             f"recorded in cache, will surface as lookup-error findings on scan",
             file=sys.stderr,
         )
 
+    if declined:
+        return 2
+    if refreshed == 0:
+        # Nothing was fetched, so this must not look like a successful
+        # refresh. Same "nothing to scan" usage error as cmd_scan.
+        print(f"[!] No packages found in {args.target}", file=sys.stderr)
+        return 2
+    if osv_errors or registry_errors:
+        # Any failed fetch (partial or total) means the cache is
+        # incomplete for this run; a zero exit would claim a clean
+        # refresh that did not happen.
+        return 1
     return 0
 
 
 def cmd_scan(args: argparse.Namespace) -> int:
     try:
-        packages, ecosystem = _detect_packages(args.target, args.ecosystem)
-    except parsers.UnsupportedManifestError as e:
-        return _emit_unsupported_manifest(args, e)
+        targets, declined = _detect_targets(args.target, args.ecosystem)
     except parsers.ParseError as e:
         print(f"[!] {e}", file=sys.stderr)
         return 2
 
-    if not packages:
+    if not targets and not declined:
         print(f"[!] No packages found in {args.target}", file=sys.stderr)
         return 2
 
     cache_dir = Path(args.cache_dir) if args.cache_dir else cache.DEFAULT_CACHE_DIR
 
-    results = scan.scan_packages(packages, ecosystem=ecosystem, cache_dir=cache_dir)
-    report = schema.build_report(results, repo=str(Path(args.target).resolve()), ecosystem=ecosystem)
+    results: list[dict] = []
+    for t in targets:
+        for note in t.get("notes", []):
+            # A requirement line that could not be named (unnamed VCS/
+            # editable/local archive) is still unassessed scope: surface
+            # it as a non-scored lookup-error, never silence.
+            results.append({
+                "name": Path(t["source"]).name or t["source"],
+                "version": None,
+                "ecosystem": t["ecosystem"],
+                "findings": [{"type": "lookup_error", "detail": note, "non_scored": True}],
+            })
+        if not t["packages"]:
+            continue
+        scanned = scan.scan_packages(t["packages"], ecosystem=t["ecosystem"], cache_dir=cache_dir)
+        for result in scanned:
+            result["ecosystem"] = t["ecosystem"]
+        results.extend(scanned)
+
+    for d in declined:
+        # Recognized-but-declined manifest: a synthetic, non-scored
+        # lookup-error scoped to the manifest itself (no packages were
+        # extracted). See DECISIONS.md §4/§5.
+        results.append({
+            "name": Path(d["source"]).name or d["source"],
+            "version": None,
+            "ecosystem": d["ecosystem"],
+            "findings": [{"type": "lookup_error", "detail": str(d["error"]),
+                          "declined_manifest": True}],
+        })
+
+    if not results:
+        print(f"[!] No packages found in {args.target}", file=sys.stderr)
+        return 2
+
+    report = schema.build_report(results, repo=str(Path(args.target).resolve()))
 
     if args.json:
         print(json.dumps(report, indent=2))
     else:
         _print_human(report)
 
-    if scan.has_coverage_gap(results):
-        if not args.json:
+    coverage_gap = scan.has_coverage_gap(results)
+    non_scored = any(f.get("non_scored") for f in report["findings"])
+    gate_rank = _GATE_RANK[args.gate]
+    blocking = [f for f in report["findings"]
+                if not f.get("non_scored") and _GATE_RANK[f["severity"]] >= gate_rank]
+
+    if not args.json:
+        if coverage_gap:
             gap_count = sum(1 for r in results for f in r["findings"] if f["type"] == "coverage-gap")
             print(
                 f"\n[!] {gap_count} coverage-gap finding(s) present "
                 f"-- run 'vsac refresh {args.target}' to populate the cache. Exiting non-zero (fail-closed).",
                 file=sys.stderr,
             )
-        return 1
+        if non_scored:
+            print("\n[!] non-scored finding(s) present (unassessed target or unusable data) "
+                  "-- exiting non-zero regardless of --gate (fail-closed).", file=sys.stderr)
+        elif blocking:
+            print(f"\n[!] {len(blocking)} finding(s) at or above --gate {args.gate} "
+                  f"-- exiting non-zero.", file=sys.stderr)
 
-    if report["summary"]["CRITICAL"] or report["summary"]["HIGH"]:
+    if coverage_gap or non_scored or blocking:
         return 1
-
     return 0
 
 
@@ -168,11 +305,36 @@ def cmd_sbom(args: argparse.Namespace) -> int:
     cache only. Exit codes: 0 on success, 2 on manifest/usage errors.
     """
     try:
-        packages, ecosystem = _detect_packages(args.target, args.ecosystem)
-    except (parsers.ParseError, parsers.UnsupportedManifestError) as e:
+        targets, declined = _detect_targets(args.target, args.ecosystem)
+    except parsers.ParseError as e:
         print(f"[!] {e}", file=sys.stderr)
         return 2
 
+    if declined:
+        for d in declined:
+            print(f"[!] {d['error']}", file=sys.stderr)
+        return 2
+
+    if not targets:
+        print(f"[!] No packages found in {args.target}", file=sys.stderr)
+        return 2
+
+    ecosystems = {t["ecosystem"] for t in targets}
+    if len(ecosystems) > 1:
+        print(
+            f"[!] Multiple ecosystems detected ({', '.join(sorted(ecosystems))}): "
+            f"one BOM has one purl vocabulary. Re-run with --ecosystem to pick one.",
+            file=sys.stderr,
+        )
+        return 2
+
+    ecosystem = targets[0]["ecosystem"]
+    packages: list[tuple[str, Optional[str]]] = []
+    for t in targets:
+        for note in t.get("notes", []):
+            print(f"[!] {note}", file=sys.stderr)
+        packages.extend(t["packages"])
+    packages = parsers.dedupe_packages(packages)
     if not packages:
         print(f"[!] No packages found in {args.target}", file=sys.stderr)
         return 2
@@ -183,50 +345,6 @@ def cmd_sbom(args: argparse.Namespace) -> int:
                           fmt=args.format, cache_dir=args.cache_dir)
     print(json.dumps(doc, indent=2))
     return 0
-
-
-def _emit_unsupported_manifest(args: argparse.Namespace, err: "parsers.UnsupportedManifestError") -> int:
-    """
-    Handle a recognized-but-declined manifest (currently: Poetry-style
-    pyproject.toml) through the normal --json envelope path instead of a
-    bare exit 2. Per DECISIONS.md's manifest-format-coverage addendum:
-    this is a lookup-error (MEDIUM), not a coverage-gap -- coverage-gap's
-    locked definition is specifically "package not in cache," a
-    cache-completeness concept, and reusing it here would blur that
-    category's meaning. There is exactly one synthetic finding, scoped
-    to the manifest itself rather than any individual package, since no
-    packages were ever extracted to scan.
-
-    Exit is non-zero (1) regardless of --gate/severity policy, mirroring
-    coverage-gap's "the scan could not meaningfully run" treatment even
-    though the category is different -- an unscanned repo must never
-    report a clean/zero exit.
-
-    The declined_manifest marker is what distinguishes this synthetic
-    finding from a real refresh-failure lookup_error in schema.py: it
-    makes the finding non_scored (fail-closed in the controller's gate),
-    because the manifest was refused by policy and no real assessment
-    happened -- unlike a network lookup error, which is scored MEDIUM.
-    """
-    target_label = str(Path(args.target).resolve())
-    synthetic_result = {
-        "name": Path(args.target).name or args.target,
-        "version": None,
-        "findings": [{"type": "lookup_error", "detail": str(err), "declined_manifest": True}],
-    }
-    report = schema.build_report([synthetic_result], repo=target_label, ecosystem="PyPI")
-
-    if args.json:
-        print(json.dumps(report, indent=2))
-    else:
-        _print_human(report)
-        print(
-            f"\n[!] Manifest recognized but not parseable by VSac (see finding above) -- "
-            f"exiting non-zero (fail-closed): this repo was not actually scanned.",
-            file=sys.stderr,
-        )
-
-    return 1
 
 
 def _print_human(report: dict) -> None:
@@ -244,11 +362,13 @@ def _print_human(report: dict) -> None:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="vsac", description="Venom-Sac — Gossamer Suite dependency risk scanner")
+    parser.add_argument("--version", action="version", version=f"vsac {__version__}")
     sub = parser.add_subparsers(dest="command", required=True)
 
     common = argparse.ArgumentParser(add_help=False)
     common.add_argument("target", nargs="?", default=".",
-                         help="requirements.txt, package.json/Cargo.toml dir, or project dir (default: current directory)")
+                         help="requirements.txt, pyproject.toml, package.json/package-lock.json, "
+                              "Cargo.toml/Cargo.lock, or project dir (default: current directory)")
     common.add_argument("--ecosystem", choices=["PyPI", "npm", "rust"], default=None,
                          help="Force ecosystem instead of auto-detecting from target")
     common.add_argument("--cache-dir", default=None, help="Override cache directory")
@@ -258,6 +378,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_scan = sub.add_parser("scan", parents=[common], help="Evaluate packages against local cache only (no network)")
     p_scan.add_argument("--json", action="store_true", help="Emit finding-envelope-conformant JSON instead of human output")
+    p_scan.add_argument("--gate", choices=["CRITICAL", "HIGH", "MEDIUM", "LOW", "INFO"], default=_DEFAULT_GATE,
+                        help=f"Minimum scored severity that fails the scan (default: {_DEFAULT_GATE}). "
+                             f"Non-scored findings always fail closed regardless of this.")
     p_scan.set_defaults(func=cmd_scan)
 
     p_sbom = sub.add_parser("sbom", parents=[common],

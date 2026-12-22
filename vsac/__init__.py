@@ -7,8 +7,14 @@ only module allowed to `import requests`, and importing vsac itself
 refresh` still works fine as an explicit, opt-in import -- it's just
 not pre-loaded as a package attribute, so it's correctly left out of
 __all__ below rather than listed-but-absent.
+
+`cli` is likewise not imported eagerly: it is an entry-point module, and
+importing it from the package __init__ makes `python -m vsac.cli` emit a
+runpy RuntimeWarning ("found in sys.modules ... prior to execution").
+`from vsac import cli` and the `vsac` console script still work.
 """
 
+from ._version import __version__
 from . import cache
 from . import cvss
 from . import scan
@@ -16,6 +22,5 @@ from . import slopsquat
 from . import parsers
 from . import sbom
 from . import schema
-from . import cli
 
-__all__ = ["cache", "cvss", "scan", "slopsquat", "parsers", "sbom", "schema", "cli"]
+__all__ = ["__version__", "cache", "cvss", "scan", "slopsquat", "parsers", "sbom", "schema"]

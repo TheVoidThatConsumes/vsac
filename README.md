@@ -2,31 +2,43 @@
 
 Dependency risk scanner for the [Gossamer Suite](https://github.com/TheVoidThatConsumes/gossamer-suite).
 
-> **Status: early / 0.x.** VSac's local-scan tier (CVE scanning + slopsquatting
-> detection) and SBOM export are implemented and tested. **The digest tier
-> (KEV/OSSF correlation, composite risk scoring) and license-compliance
-> checking are not yet implemented.** See [Roadmap](#roadmap) below before
-> depending on this for anything beyond CVE/slopsquat scanning and SBOM export.
+> **Status: early / 0.x.** VSac's local-scan tier (CVE scanning +
+> slopsquatting detection) and SBOM export are implemented and covered by
+> a pytest suite (with CI). **The digest tier (KEV/OSSF correlation,
+> composite risk scoring) and license-compliance checking are not yet
+> implemented.** See [Roadmap](#roadmap) before depending on this for
+> anything beyond CVE/slopsquat scanning and SBOM export.
 
 ## What it does today
 
 - `vsac refresh <target>` — fetches OSV vulnerability data and registry
   metadata for your project's dependencies into a local cache. The only
-  command that touches the network.
-- `vsac scan <target>` — evaluates cached data and reports findings.
-  **Never makes a network call**, by design — see
-  [Design](#design-network-isolation) below.
+  command that touches the network. Exits `1` if any fetch failed (total
+  or partial; the failures are also recorded in the cache and surface on
+  the next scan), `2` if there is nothing to refresh or the manifest is a
+  usage error.
+- `vsac scan <target> [--json] [--gate SEVERITY]` — evaluates cached
+  data and reports findings. **Never makes a network call**, by design —
+  see [Design](#design-network-isolation) below.
 - `vsac sbom <target> [--format cyclonedx|spdx]` — emits an SBOM
-  (CycloneDX 1.7 or SPDX 2.3, both current official spec versions) from
-  the dependency manifest, printed as JSON on stdout. **Never makes a
-  network call**: license fields are best-effort enrichment from the
-  refresh cache only, so a BOM works even before `refresh` has run.
+  (CycloneDX 1.7, or SPDX 2.3 JSON) from the dependency manifest, printed
+  as JSON on stdout. **Never makes a network call**: license fields are
+  best-effort enrichment from the refresh cache only, so a BOM works even
+  before `refresh` has run.
+- `vsac --version` / `python -m vsac` work from a checkout as well as an
+  installed wheel.
 
 Findings cover:
-- **Known CVEs** (via [OSV](https://osv.dev)), with real CVSS-derived severity
-- **Outdated / stale dependencies** (advisory signals, not vulnerabilities)
+- **Known CVEs** (via [OSV](https://osv.dev)), with CVSS-derived severity
+  (CVSS v3 is scored exactly; v2 is scored exactly; v4 vectors get a
+  conservative severity floor rather than being ignored)
+- **Outdated / stale dependencies** (advisory signals, not
+  vulnerabilities; the OUTDATED signal is currently PyPI-only)
 - **Slopsquatting** — package names matching patterns commonly seen in
   AI-hallucinated dependencies, and newly-registered packages
+- **Lookup/coverage signals** — refresh failures, unusable or expired
+  cache entries, unpinned dependencies OSV cannot assess, and packages
+  missing from the cache
 
 ## Install
 
@@ -37,24 +49,46 @@ pip install vsac
 ## Usage
 
 ```bash
-# From a project directory (auto-detects requirements.txt, package.json/
-# package-lock.json, or Cargo.toml/Cargo.lock):
+# From a project directory (auto-detects ALL of: requirements.txt,
+# pyproject.toml, package.json/package-lock.json, Cargo.toml/Cargo.lock):
 vsac refresh .
 vsac scan .
+vsac scan . --gate MEDIUM --json
 vsac sbom .                          # CycloneDX 1.7 JSON on stdout
-vsac sbom requirements.txt --format spdx   # or SPDX 2.3
+vsac sbom requirements.txt --format spdx   # or SPDX 2.3 JSON
 
 # Or point at a specific file:
 vsac refresh requirements.txt
-vsac scan requirements.txt --json
+vsac scan pyproject.toml --json
+vsac scan package-lock.json
 ```
 
-Exit codes: `0` clean, `1` a `coverage-gap` finding or a CRITICAL/HIGH
-severity finding is present, `2` usage/parse error (`sbom` is `0` on
-success / `2` on manifest error — its stdout is the BOM, not a finding
-envelope). See `DECISIONS.md`
-in the [gossamer-suite](https://github.com/TheVoidThatConsumes/gossamer-suite)
-repo for the full rationale.
+Manifest support:
+- **PyPI**: `requirements*.txt`, `pyproject.toml` PEP 621
+  `[project.dependencies]`. Poetry-style pyproject is recognized but
+  declined (reported as a non-scored finding, not crashed on).
+  Python 3.10 note: stdlib `tomllib` only exists on 3.11+, so TOML
+  manifests are a parse error on 3.10 (use a requirements export).
+- **npm**: `package-lock.json` (preferred) or `package.json`.
+- **rust**: `Cargo.lock` (preferred) or `Cargo.toml`.
+
+A directory containing several ecosystems is scanned across all of them.
+
+## Exit codes
+
+`vsac scan`:
+
+- `0` — no finding at or above `--gate` (default `HIGH`), and nothing
+  non-scored.
+- `1` — any non-scored finding (coverage-gap, declined manifest, unusable/
+  expired cache entry, unpinned dependency) **or** any scored finding at
+  or above `--gate`. Non-scored findings fail closed regardless of the
+  gate.
+- `2` — usage/parse error (nothing to scan).
+
+`vsac refresh`: `0` success, `1` any fetch failure, `2` usage/parse error.
+`vsac sbom`: `0` success, `2` manifest/usage error (its stdout is the BOM,
+not a finding envelope). See `DECISIONS.md` for the full rationale.
 
 ## Design: network isolation
 
@@ -62,7 +96,21 @@ repo for the full rationale.
 OSV. All vulnerability/registry data comes from a local cache, written
 only by the separate `vsac refresh` command. This is deliberate and
 tested: plain `import vsac` does not load `requests` at all; it's only
-pulled in when `refresh` is explicitly invoked.
+pulled in when `refresh` is explicitly invoked. Cache entries are
+versioned, validated on read, and expire after 30 days (a refresh is
+required rather than silently trusting stale data).
+
+## Development
+
+```bash
+python -m pip install -e ".[dev]"
+python -m pytest -q
+```
+
+The suite covers every fixed finding, validates `scan --json` output
+against the Gossamer finding-envelope schema, and builds/smoke-tests the
+wheel. CI runs it on Python 3.10–3.14 plus a wheel build. Release steps
+are in [RELEASING.md](RELEASING.md).
 
 ## Roadmap
 

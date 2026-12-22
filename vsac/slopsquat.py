@@ -83,17 +83,26 @@ def registry_dates(meta: Optional[dict], ecosystem: str) -> list[str]:
     if not meta:
         return []
     if ecosystem == "npm":
-        time_map = meta.get("time", {})
-        return [v for k, v in time_map.items() if k not in ("created", "modified")]
+        time_map = meta.get("time")
+        if not isinstance(time_map, dict):
+            return []
+        return [v for k, v in time_map.items() if k not in ("created", "modified") and isinstance(v, str)]
     if ecosystem == "rust":
-        versions = meta.get("versions", [])
-        return [v.get("created_at") for v in versions if v.get("created_at")]
+        versions = meta.get("versions")
+        if not isinstance(versions, list):
+            return []
+        return [v.get("created_at") for v in versions
+                if isinstance(v, dict) and isinstance(v.get("created_at"), str)]
     # PyPI
+    releases = meta.get("releases")
+    if not isinstance(releases, dict):
+        return []
     return [
         f.get("upload_time")
-        for rel_files in meta.get("releases", {}).values()
+        for rel_files in releases.values()
+        if isinstance(rel_files, list)
         for f in rel_files
-        if f.get("upload_time")
+        if isinstance(f, dict) and isinstance(f.get("upload_time"), str)
     ]
 
 

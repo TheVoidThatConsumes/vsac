@@ -4,7 +4,9 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "vsac"
-version = "0.3.0"
+# Single source of truth: vsac/_version.py. pyproject stays dynamic but
+# declares the attribute explicitly below, so the version is discoverable.
+dynamic = ["version"]
 description = "Venom-Sac — dependency risk scanner for the Gossamer Suite (CVE, slopsquatting, SBOM; digest tier not yet implemented)"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -15,26 +17,42 @@ authors = [
 ]
 classifiers = [
     "Development Status :: 3 - Alpha",
+    "Environment :: Console",
     "Intended Audience :: Developers",
     "Topic :: Security",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
 ]
 
 dependencies = [
     "requests>=2.31,<3",
 ]
 
+[project.urls]
+Homepage = "https://github.com/TheVoidThatConsumes/vsac"
+Source = "https://github.com/TheVoidThatConsumes/vsac"
+"Bug Tracker" = "https://github.com/TheVoidThatConsumes/vsac/issues"
+
 [project.optional-dependencies]
 dev = [
     "pytest>=8.0",
     "jsonschema>=4.0",
+    "setuptools>=77",
+]
+release = [
+    "build",
+    "twine",
 ]
 
 [project.scripts]
 vsac = "vsac.cli:main"
+
+[tool.setuptools.dynamic]
+version = { attr = "vsac._version.__version__" }
 
 [tool.setuptools.packages.find]
 include = ["vsac*"]

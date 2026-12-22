@@ -1,0 +1,111 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/TheVoidThatConsumes/gossamer-suite/schema/finding-envelope.schema.json",
+  "title": "Gossamer Finding Report Envelope",
+  "description": "The shared JSON output shape every Gossamer suite tool emits via --json.",
+  "type": "object",
+  "required": ["schema_version", "tool", "timestamp", "repo", "findings", "summary"],
+  "additionalProperties": true,
+  "properties": {
+    "schema_version": {
+      "type": "string",
+      "description": "Version of this envelope schema the report conforms to.",
+      "const": "1.0"
+    },
+    "tool": {
+      "type": "string",
+      "description": "Name of the tool that produced this report, e.g. 'tokenwatch'."
+    },
+    "timestamp": {
+      "type": "string",
+      "format": "date-time",
+      "description": "ISO 8601 UTC timestamp of when the scan ran."
+    },
+    "repo": {
+      "type": "string",
+      "description": "Path or identifier of the scanned repository."
+    },
+    "baseline_commit": {
+      "type": "string",
+      "description": "Commit SHA used as an integrity reference, where applicable."
+    },
+    "findings": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/finding" }
+    },
+    "summary": { "$ref": "#/$defs/summary" },
+    "warnings": {
+      "type": "array",
+      "description": "Optional tool-level warnings for this run -- integrity or completeness signals that are not findings but should not be silent (e.g. 'workflow tamper detected'). Forwarded by `gossamer audit` into the aggregate report's warnings list with the tool name prefixed.",
+      "items": { "type": "string" }
+    }
+  },
+  "$defs": {
+    "severity": {
+      "type": "string",
+      "enum": ["CRITICAL", "HIGH", "MEDIUM", "LOW", "INFO"]
+    },
+    "summary": {
+      "type": "object",
+      "required": ["total", "CRITICAL", "HIGH", "MEDIUM", "LOW", "INFO"],
+      "additionalProperties": false,
+      "properties": {
+        "total": { "type": "integer", "minimum": 0 },
+        "CRITICAL": { "type": "integer", "minimum": 0 },
+        "HIGH": { "type": "integer", "minimum": 0 },
+        "MEDIUM": { "type": "integer", "minimum": 0 },
+        "LOW": { "type": "integer", "minimum": 0 },
+        "INFO": { "type": "integer", "minimum": 0 },
+        "non_scored_count": { "type": "integer", "minimum": 0 },
+        "accepted_count": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Findings marked `accepted: true` (a reviewed baseline entry). They stay in `findings` but are excluded from the severity buckets, so they never gate. `total` still counts them."
+        }
+      }
+    },
+    "finding": {
+      "type": "object",
+      "description": "Strict core required on every finding. Tool-specific fields (e.g. VSac's risk_score, source) are permitted as additional properties and must not be relied on by generic suite tooling like `gossamer audit`.",
+      "required": ["id", "severity", "category", "title", "location"],
+      "additionalProperties": true,
+      "properties": {
+        "id": {
+          "type": "string",
+          "description": "Unique, tool-prefixed identifier, e.g. 'PW-INJ-001'.",
+          "pattern": "^[A-Z]{2,3}-[A-Z0-9]+-[0-9]{3,}$"
+        },
+        "severity": { "$ref": "#/$defs/severity" },
+        "category": {
+          "type": "string",
+          "description": "Machine-readable slug drawn from the shared category taxonomy (schema/categories.json).",
+          "pattern": "^[a-z0-9]+(-[a-z0-9]+)*$"
+        },
+        "title": {
+          "type": "string",
+          "description": "Human-readable one-line summary."
+        },
+        "description": {
+          "type": "string",
+          "description": "Full explanation with remediation guidance."
+        },
+        "location": {
+          "type": "string",
+          "description": "File, line, or step reference. Deliberately opaque and tool-defined -- tokenwatch's location may be a commit+path, pipewatch's may be a pipeline+step, and so on. Consumers (including Web's history/identity tracking, which keys on id+location) must treat this as an opaque string for equality comparison only. Never parse, split, or structurally compare it across tools."
+        },
+        "evidence": {
+          "type": "string",
+          "description": "Supporting detail — diff, fingerprint, matched pattern."
+        },
+        "non_scored": {
+          "type": "boolean",
+          "description": "True if this finding's severity is a schema-required placeholder rather than a real risk assessment -- signals that meaningful evaluation could not proceed for this finding's scope (e.g. no cache entry, no baseline, declined manifest format). Absent or false means this finding participates in normal severity-based gating."
+        },
+        "accepted": {
+          "type": "boolean",
+          "description": "True if a reviewed findings baseline accepted this exact finding (tokenwatch TW-26). Accepted findings stay visible (severity INFO) but are excluded from the aggregate gate's severity counts; they are never a way to accept coverage gaps."
+        }
+      }
+    }
+  }
+}

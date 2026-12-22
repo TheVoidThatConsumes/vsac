@@ -8,14 +8,15 @@ lookups), the only I/O here is reading the local cache that
 `vsac refresh` populated — a cached entry's license is best-effort
 enrichment; an absent or failed entry simply yields a component
 without license fields. It never fetches, and it never fails a BOM
-because refresh hasn't run yet.
+because refresh hasn't run yet. The cache is loaded once per run, not
+re-read per component.
 
 Two formats, both widely consumed and both named in EU CRA (Regulation
 (EU) 2024/2847, Article 13 / Annex I) guidance for machine-readable
 SBOMs:
-  - CycloneDX 1.7 JSON — https://cyclonedx.org/ (current spec version;
-    tools emitted in the modern `tools.components` form, the legacy
-    flat-array form being deprecated)
+  - CycloneDX 1.7 JSON — https://cyclonedx.org/ (current CycloneDX spec
+    version; SPDX 3.x is the current SPDX version, but 2.3 remains the
+    format the JSON-consuming ecosystem accepts)
   - SPDX 2.3 JSON — https://spdx.github.io/spdx-spec/v2.3/
 
 Per DECISIONS.md, `vsac sbom` is a data-export command: its stdout IS
@@ -27,6 +28,11 @@ partial BOM ever printed).
 CRA minimum coverage is top-level dependencies — exactly what the
 manifest parsers produce, so every component carries scope "required"
 (CycloneDX) / a DEPENDS_ON relationship from the root (SPDX).
+
+Identifiers are valid, canonical URLs/URIs: purls are percent-encoded
+and ecosystem-normalized (PEP 503 for PyPI, npm scopes kept as encoded
+namespaces), and SPDX's documentNamespace is a real URI even when the
+project directory name contains spaces.
 """
 
 from __future__ import annotations
@@ -36,15 +42,10 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
-
-from importlib.metadata import PackageNotFoundError, version as _dist_version
+from urllib.parse import quote
 
 from . import cache
-
-try:
-    _VERSION = _dist_version("vsac")
-except PackageNotFoundError:
-    _VERSION = "unknown"
+from ._version import __version__
 
 _PURL_SCHEME = {"PyPI": "pypi", "npm": "npm", "rust": "cargo"}
 
@@ -56,13 +57,30 @@ def _now() -> str:
 def _purl(name: str, version: Optional[str], ecosystem: str) -> str:
     """Package-URL per the purl spec (https://github.com/package-url/purl-spec).
 
-    PyPI names are lowercased: the ecosystem is case-insensitive and
-    the canonical purl form is lowercase. npm/cargo names are already
-    lowercase by registry rule and are kept as declared.
+    Names are percent-encoded per path segment and ecosystem-normalized:
+      - PyPI: PEP 503 canonical name (underscores become dashes), reusing
+        cache.normalize_name so the cache key and the purl can never drift.
+      - npm: a scoped name "@scope/pkg" becomes namespace %40scope + name pkg,
+        matching the spec's canonical `pkg:npm/%40scope/pkg@...` form.
+      - cargo: crate names are lowercase by registry rule.
     """
     scheme = _PURL_SCHEME.get(ecosystem, "pypi")
-    n = name.lower() if scheme == "pypi" else name
-    return f"pkg:{scheme}/{n}@{version}" if version else f"pkg:{scheme}/{n}"
+
+    if scheme == "pypi":
+        path = quote(cache.normalize_name(name, "PyPI"), safe="")
+    elif scheme == "npm":
+        npm_name = name.lower()  # npm names are lowercase by registry rule
+        if npm_name.startswith("@") and "/" in npm_name:
+            scope, _, base = npm_name.partition("/")
+            path = f"{quote(scope, safe='')}/{quote(base, safe='')}"
+        else:
+            path = quote(npm_name, safe="")
+    else:  # cargo
+        path = quote(name.lower(), safe="")
+
+    if version:
+        return f"pkg:{scheme}/{path}@{quote(str(version), safe='')}"
+    return f"pkg:{scheme}/{path}"
 
 
 def _license_from_registry(meta, ecosystem: str, version: Optional[str]) -> Optional[str]:
@@ -77,43 +95,55 @@ def _license_from_registry(meta, ecosystem: str, version: Optional[str]) -> Opti
         return None
 
     if ecosystem == "PyPI":
-        info = meta.get("info") or {}
+        info = meta.get("info")
+        if not isinstance(info, dict):
+            info = {}
         lic = info.get("license") or ""
         if not lic:
             # PyPI often leaves the `license` field blank even when the
             # license is declared via trove classifiers — fall back to
             # them before giving up.
             classifiers = info.get("classifiers") or []
-            license_classifiers = [c for c in classifiers if c.startswith("License ::")]
+            license_classifiers = [c for c in classifiers
+                                   if isinstance(c, str) and c.startswith("License ::")]
             if license_classifiers:
                 lic = license_classifiers[0].split(" :: ")[-1]
         return lic or None
 
     if ecosystem == "npm":
-        versions = meta.get("versions") or {}
+        versions = meta.get("versions")
+        if not isinstance(versions, dict):
+            versions = {}
         vmeta = versions.get(version) if version else None
-        return (vmeta or {}).get("license") or meta.get("license") or None
+        if not isinstance(vmeta, dict):
+            vmeta = {}
+        return vmeta.get("license") or meta.get("license") or None
 
     if ecosystem == "rust":
-        versions = meta.get("versions") or []
+        versions = meta.get("versions")
+        if not isinstance(versions, list):
+            versions = []
         if version:
-            vmeta = next((v for v in versions if v.get("num") == version), None)
+            vmeta = next((v for v in versions if isinstance(v, dict) and v.get("num") == version), None)
         else:
-            vmeta = versions[0] if versions else None
+            vmeta = versions[0] if versions and isinstance(versions[0], dict) else None
         return (vmeta or {}).get("license") or None
 
     return None
 
 
-def _cached_license(name: str, version: Optional[str], ecosystem: str, cache_dir: Path) -> Optional[str]:
+def _cached_license(name: str, version: Optional[str], ecosystem: str,
+                    cache_dir: Path, entries: Optional[dict] = None) -> Optional[str]:
     """License for (name, version) if the refresh cache has registry metadata for it."""
-    entry = cache.get_entry(name, version, ecosystem=ecosystem, cache_dir=cache_dir)
+    entry = cache.get_entry(name, version, ecosystem=ecosystem,
+                            cache_dir=cache_dir, entries=entries)
     if not entry:
         return None
     return _license_from_registry(entry.get("registry_meta"), ecosystem, version)
 
 
-def _cyclonedx(packages: list, ecosystem: str, product_name: str, cache_dir: Path) -> dict:
+def _cyclonedx(packages: list, ecosystem: str, product_name: str, cache_dir: Path,
+               entries: Optional[dict] = None) -> dict:
     components = []
     for name, version in packages:
         comp: dict = {
@@ -124,7 +154,7 @@ def _cyclonedx(packages: list, ecosystem: str, product_name: str, cache_dir: Pat
         }
         if version:
             comp["version"] = version
-        lic = _cached_license(name, version, ecosystem, cache_dir)
+        lic = _cached_license(name, version, ecosystem, cache_dir, entries)
         if lic:
             comp["licenses"] = [{"license": {"name": lic}}]
         components.append(comp)
@@ -138,15 +168,19 @@ def _cyclonedx(packages: list, ecosystem: str, product_name: str, cache_dir: Pat
             "timestamp": _now(),
             # 1.7-canonical tools shape: the generator as a component.
             # The legacy flat tool-array form is deprecated in the schema.
-            "tools": {"components": [{"type": "application", "name": "vsac", "version": _VERSION}]},
+            "tools": {"components": [{"type": "application", "name": "vsac", "version": __version__}]},
             "component": {"type": "application", "name": product_name},
         },
         "components": components,
     }
 
 
-def _spdx(packages: list, ecosystem: str, product_name: str, cache_dir: Path) -> dict:
-    doc_namespace = f"https://spdx.org/spdxdocs/{product_name}-{uuid.uuid4()}"
+def _spdx(packages: list, ecosystem: str, product_name: str, cache_dir: Path,
+          entries: Optional[dict] = None) -> dict:
+    # documentNamespace must be a valid URI. A directory named
+    # "proj space" must not produce a raw space in it.
+    namespace_slug = re.sub(r"[^A-Za-z0-9._-]+", "-", product_name).strip("-") or "project"
+    doc_namespace = f"https://spdx.org/spdxdocs/{namespace_slug}-{uuid.uuid4()}"
 
     spdx_packages: list[dict] = [
         {
@@ -171,7 +205,7 @@ def _spdx(packages: list, ecosystem: str, product_name: str, cache_dir: Path) ->
 
     for i, (name, version) in enumerate(packages):
         spdx_id = f"SPDXRef-Package-{i}-{re.sub(r'[^A-Za-z0-9.]', '-', name)}"
-        lic = _cached_license(name, version, ecosystem, cache_dir)
+        lic = _cached_license(name, version, ecosystem, cache_dir, entries)
         spdx_packages.append({
             "SPDXID": spdx_id,
             "name": name,
@@ -203,7 +237,7 @@ def _spdx(packages: list, ecosystem: str, product_name: str, cache_dir: Path) ->
         "documentNamespace": doc_namespace,
         "creationInfo": {
             "created": _now(),
-            "creators": [f"Tool: vsac-{_VERSION}"],
+            "creators": [f"Tool: vsac-{__version__}"],
         },
         "packages": spdx_packages,
         "relationships": relationships,
@@ -225,6 +259,8 @@ def build_sbom(packages: list[tuple[str, Optional[str]]], ecosystem: str,
     if fmt not in ("cyclonedx", "spdx"):
         raise ValueError(f"unknown SBOM format: {fmt!r} (expected 'cyclonedx' or 'spdx')")
     cache_root = Path(cache_dir) if cache_dir else cache.DEFAULT_CACHE_DIR
+    # One cache load for the whole BOM, not one per component.
+    entries = cache.load_ecosystem_cache(ecosystem, cache_root)
     if fmt == "cyclonedx":
-        return _cyclonedx(packages, ecosystem, product_name, cache_root)
-    return _spdx(packages, ecosystem, product_name, cache_root)
+        return _cyclonedx(packages, ecosystem, product_name, cache_root, entries)
+    return _spdx(packages, ecosystem, product_name, cache_root, entries)

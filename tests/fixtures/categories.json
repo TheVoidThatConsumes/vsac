@@ -1,0 +1,33 @@
+{
+  "$comment": "Controlled vocabulary for the `category` field in the finding schema. Add new slugs here before a tool starts emitting them, so categories never drift into per-tool synonyms. This file is owned by gossamer-suite's controller -- tool instances propose additions/changes back to the controller rather than editing this file directly.",
+  "categories": [
+    { "slug": "secret-exposure", "description": "Credential or secret found in source, history, or config.", "used_by": ["tokenwatch"] },
+    { "slug": "scan-coverage-gap", "description": "Tool could not scan its full intended scope (e.g. history truncated by a shallow clone) -- findings and clean results from this run may be incomplete.", "used_by": ["tokenwatch"] },
+    { "slug": "pull-request-target", "description": "Workflow checks out untrusted code with elevated permissions.", "used_by": ["pipewatch"] },
+    { "slug": "script-injection", "description": "User-controlled input reaches a shell command unsanitized.", "used_by": ["pipewatch"] },
+    { "slug": "permission-misconfig", "description": "Overly broad or missing permission scoping.", "used_by": ["pipewatch"] },
+    { "slug": "mutable-pin", "description": "Reference not locked to an immutable commit SHA or digest.", "used_by": ["pipewatch"] },
+    { "slug": "invalid-pin", "description": "Pinned reference does not exist upstream.", "used_by": ["pipewatch"] },
+    { "slug": "workflow-chain", "description": "Write-permissioned workflow reachable via indirect trigger.", "used_by": ["pipewatch"] },
+    { "slug": "runner-drift", "description": "Environment or tool version drift between CI runs.", "used_by": ["pipewatch"] },
+    { "slug": "pipeline-file-change", "description": "A tracked pipeline file changed from baseline in a way not captured by any more specific pipewatch finding in the same run, including cases where the current version could not be parsed for step-level analysis. Fallback-only signal -- must not fire alongside a more specific finding for the same file in the same run, to avoid double-counting a single change as multiple findings.", "used_by": ["pipewatch"] },
+    { "slug": "workflow-step-tampering", "description": "An individual workflow step was added, removed, or had its fingerprint changed relative to baseline.", "used_by": ["pipewatch"] },
+    { "slug": "self-hosted-runner", "description": "Workflow runs on a self-hosted runner, which carries different trust assumptions than GitHub-hosted runners (persistent state, broader network/infra access, outside GitHub's isolation guarantees). Presence-based, not drift-based.", "used_by": ["pipewatch"] },
+    { "slug": "config-drift", "description": "Security-sensitive configuration changed from its known-good baseline.", "used_by": ["molt"] },
+    { "slug": "artifact-integrity", "description": "Build output does not match what the pipeline claims to have produced.", "used_by": ["molt"] },
+    { "slug": "known-vulnerability", "description": "Dependency has a published CVE.", "used_by": ["vsac"] },
+    { "slug": "actively-exploited", "description": "Vulnerability confirmed under active exploitation (e.g. CISA KEV).", "used_by": ["vsac"] },
+    { "slug": "malicious-package", "description": "Package confirmed malicious or part of a known campaign.", "used_by": ["vsac"] },
+    { "slug": "slopsquatting", "description": "Package name matches a common AI-hallucinated dependency pattern, or shows signals of a newly-registered/name-confusable package.", "used_by": ["vsac"] },
+    { "slug": "license-conflict", "description": "Dependency license conflicts with declared project license.", "used_by": ["vsac"] },
+    { "slug": "dependency-outdated", "description": "A newer version exists as of last refresh, with no confirmed active-exploit signal (see known-vulnerability/actively-exploited for that).", "used_by": ["vsac"] },
+    { "slug": "dependency-stale", "description": "No release activity for an extended period (as of last refresh) -- a hygiene signal, not a security finding on its own.", "used_by": ["vsac"] },
+    { "slug": "lookup-error", "description": "A refresh-time fetch (OSV or registry) failed and was recorded in cache -- data is unavailable, not clean. Also used for a recognized-but-unsupported dependency manifest format (e.g. Poetry-style pyproject.toml), where VSac knows a manifest is present but cannot parse it.", "used_by": ["vsac"] },
+    { "slug": "coverage-gap", "description": "The tool had nothing to evaluate against for this target (e.g. no local-cache entry, no baseline configured). Not a severity-scale finding; always forces a non-zero exit and is excluded from aggregate/rollup scores.", "used_by": ["vsac", "pipewatch", "wyrm"] },
+    { "slug": "network-threat", "description": "A network intrusion-detection signature fired (Suricata alert) with no more specific network category.", "used_by": ["ocelli"] },
+    { "slug": "network-exfiltration", "description": "Traffic consistent with data exfiltration or sensitive-information disclosure over the network.", "used_by": ["ocelli"] },
+    { "slug": "network-privilege-escalation", "description": "Network activity indicating an attempt to gain elevated privileges.", "used_by": ["ocelli"] },
+    { "slug": "network-scan", "description": "Reconnaissance or port/network scanning detected.", "used_by": ["ocelli"] },
+    { "slug": "malware-traffic", "description": "Traffic associated with malware or a network trojan.", "used_by": ["ocelli"] }
+  ]
+}

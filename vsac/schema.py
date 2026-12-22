@@ -120,14 +120,27 @@ def _is_non_scored(finding: dict) -> bool:
     gate_passed() non_scored rule (see DECISIONS.md).
 
     lookup_error + declined_manifest: the manifest was skipped by
-    policy (unsupported type), so the package was never assessed. A
-    lookup_error from a real refresh failure stays scored (MEDIUM) --
-    that's a cache-health warning about a package we DID assess.
+    policy (unsupported type), so the package was never assessed.
+
+    lookup_error + cache_invalid: the cache entry was malformed,
+    written by an incompatible cache format, or expired -- data exists
+    but cannot be trusted, so the package was effectively not assessed.
+
+    lookup_error + unpinned: OSV cannot answer a version-specific
+    question without a version; the dependency was not really assessed.
+
+    A lookup_error from an actual refresh fetch failure has none of
+    these markers and stays scored (MEDIUM) -- that's a cache-health
+    warning about a package we DID attempt to assess.
     """
     if finding["type"] == "coverage-gap":
         return True
+    if finding.get("non_scored"):
+        return True
     if finding["type"] == "lookup_error":
-        return bool(finding.get("declined_manifest"))
+        return bool(finding.get("declined_manifest")
+                    or finding.get("cache_invalid")
+                    or finding.get("unpinned"))
     return False
 
 
@@ -179,6 +192,7 @@ def to_findings(scan_results: list[dict], ecosystem: str = "PyPI") -> list[dict]
 
     for result in scan_results:
         name, version = result["name"], result["version"]
+        result_ecosystem = result.get("ecosystem", ecosystem)
         for f in result["findings"]:
             code = _id_code_for(f)
             counters[code] = counters.get(code, 0) + 1
@@ -190,13 +204,15 @@ def to_findings(scan_results: list[dict], ecosystem: str = "PyPI") -> list[dict]
                 "category": _category_for(f),
                 "title": _title_for(f, name, version),
                 "description": f.get("detail", ""),
-                "location": _location_for(name, version, ecosystem),
+                "location": _location_for(name, version, result_ecosystem),
                 # --- native fields (schema permits additionalProperties) ---
                 "package": name,
                 "version": version,
-                "ecosystem": ecosystem,
+                "ecosystem": result_ecosystem,
             }
-            if f.get("type") == "CVE" or f.get("id"):
+            # `cve` is a CVE identifier, nothing else: OUTDATED/STALE's
+            # internal subtype id must never leak into this field.
+            if f.get("type") == "CVE":
                 envelope_finding["cve"] = f.get("id")
             if f.get("fixed"):
                 envelope_finding["fixed"] = f["fixed"]
@@ -208,9 +224,12 @@ def to_findings(scan_results: list[dict], ecosystem: str = "PyPI") -> list[dict]
 
 
 def summarize(findings: list[dict]) -> dict:
-    counts = {"total": len(findings), "CRITICAL": 0, "HIGH": 0, "MEDIUM": 0, "LOW": 0, "INFO": 0}
+    counts = {"total": len(findings), "CRITICAL": 0, "HIGH": 0, "MEDIUM": 0, "LOW": 0, "INFO": 0,
+              "non_scored_count": 0}
     for f in findings:
         counts[f["severity"]] += 1
+        if f.get("non_scored"):
+            counts["non_scored_count"] += 1
     return counts
 
 

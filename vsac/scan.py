@@ -10,7 +10,9 @@ what refresh already wrote via vsac.cache.
 
 Because there's no I/O left in the per-package evaluation, the
 ThreadPoolExecutor from xbom's cmd_scan is gone too — it existed only to
-parallelize network round-trips, which no longer happen here.
+parallelize network round-trips, which no longer happen here. The one
+remaining I/O cost is loading the cache file, which scan_packages pays
+exactly once per run and passes through to every package.
 
 This file is orchestration only: CVE-extraction from cached OSV data,
 the OUTDATED check, and cache-miss/lookup-error handling. Slopsquatting
@@ -24,7 +26,12 @@ Finding types:
   - "slopsquatting"  — not-found / newly-registered / sloppy-name signals,
                         from vsac.slopsquat plus the not-found check below
   - "lookup_error"   — the cached refresh recorded an OSV or registry
-                        fetch failure (i.e. it WAS attempted, but failed)
+                        fetch failure (i.e. it WAS attempted, but failed),
+                        or the cached entry is malformed/expired, or the
+                        dependency is unpinned so OSV could not be asked a
+                        version-specific question. The latter two are
+                        non_scored (fail closed); a refresh failure is a
+                        scored MEDIUM per DECISIONS.md.
   - "coverage-gap"   — no cache entry exists at all for this package.
                         Not a severity-scale finding. Excluded from any
                         aggregate/rollup score. Forces a non-zero exit
@@ -52,8 +59,13 @@ def _extract_cve_findings(vulns: list) -> list[dict]:
             })
             continue
 
-        aliases = v.get("aliases", [v.get("id", "?")])
-        cve_id = next((a for a in aliases if a.startswith("CVE-")), v.get("id", "?"))
+        vuln_id = v.get("id")
+        default_id = vuln_id if isinstance(vuln_id, str) else "?"
+        aliases = v.get("aliases")
+        if not isinstance(aliases, list):
+            aliases = [default_id]
+        aliases = [a for a in aliases if isinstance(a, str)]
+        cve_id = next((a for a in aliases if a.startswith("CVE-")), default_id)
 
         # Dedupe by CVE ID: OSV can legitimately return the same CVE
         # more than once for a single query (e.g. matched via multiple
@@ -83,7 +95,8 @@ def _extract_cve_findings(vulns: list) -> list[dict]:
 
 
 def scan_one_package(name: str, version: Optional[str], ecosystem: str = "PyPI",
-                      cache_dir=cache.DEFAULT_CACHE_DIR) -> dict:
+                      cache_dir=cache.DEFAULT_CACHE_DIR,
+                      entries: Optional[dict] = None) -> dict:
     """
     Pure, cache-only evaluation of a single package. No network I/O.
 
@@ -91,10 +104,14 @@ def scan_one_package(name: str, version: Optional[str], ecosystem: str = "PyPI",
     never been refreshed, findings is exactly one coverage-gap finding —
     no CVE/supply-chain/slopsquatting evaluation is attempted, since
     there's nothing cached to evaluate against.
-    """
-    entry = cache.get_entry(name, version, ecosystem=ecosystem, cache_dir=cache_dir)
 
-    if entry is None:
+    `entries` is the already-loaded ecosystem cache from scan_packages;
+    when omitted the file is read once for this lookup (library use).
+    """
+    entry, cache_error = cache.lookup(name, version, ecosystem=ecosystem,
+                                      cache_dir=cache_dir, entries=entries)
+
+    if entry is None and cache_error is None:
         return {
             "name": name,
             "version": version,
@@ -107,6 +124,20 @@ def scan_one_package(name: str, version: Optional[str], ecosystem: str = "PyPI",
             }],
         }
 
+    if cache_error is not None:
+        # Present-but-unusable cache data (malformed entry, old cache
+        # format, or past MAX_ENTRY_AGE_DAYS). Fail closed: it must never
+        # evaluate as "no vulnerabilities".
+        return {
+            "name": name,
+            "version": version,
+            "findings": [{
+                "type": "lookup_error",
+                "detail": f"cached data for {name}=={version or 'unpinned'} is unusable: {cache_error}",
+                "cache_invalid": True,
+            }],
+        }
+
     findings: list[dict] = []
 
     osv_status = entry.get("osv_status")
@@ -114,6 +145,16 @@ def scan_one_package(name: str, version: Optional[str], ecosystem: str = "PyPI",
         findings.append({
             "type": "lookup_error",
             "detail": "cached refresh recorded an OSV fetch failure for this package",
+        })
+    elif osv_status == "unpinned":
+        findings.append({
+            "type": "lookup_error",
+            "detail": (
+                "dependency is unpinned (no exact version), so OSV could not be "
+                "asked a version-specific question -- pin it with == to get a real "
+                "vulnerability assessment"
+            ),
+            "unpinned": True,
         })
     else:
         findings.extend(_extract_cve_findings(entry.get("osv_vulns") or []))
@@ -134,7 +175,8 @@ def scan_one_package(name: str, version: Optional[str], ecosystem: str = "PyPI",
         })
     elif registry_status == "ok":
         if ecosystem == "PyPI" and meta and version:
-            latest = meta.get("info", {}).get("version", "")
+            info = meta.get("info")
+            latest = info.get("version", "") if isinstance(info, dict) else ""
             if latest and latest != version:
                 findings.append({
                     "type": "supply chain", "id": "OUTDATED",
@@ -148,30 +190,15 @@ def scan_one_package(name: str, version: Optional[str], ecosystem: str = "PyPI",
 
 def scan_packages(packages: list[tuple[str, Optional[str]]], ecosystem: str = "PyPI",
                    cache_dir=cache.DEFAULT_CACHE_DIR) -> list[dict]:
-    """Pure sequential loop — no thread pool, since there's no I/O left to parallelize."""
-    return [scan_one_package(name, version, ecosystem=ecosystem, cache_dir=cache_dir)
+    """
+    Pure sequential loop over one ecosystem. The cache file is loaded
+    ONCE for the whole run (not re-read per package) and passed through.
+    """
+    entries = cache.load_ecosystem_cache(ecosystem, cache_dir)
+    return [scan_one_package(name, version, ecosystem=ecosystem,
+                             cache_dir=cache_dir, entries=entries)
             for name, version in packages]
 
 
 def has_coverage_gap(results: list[dict]) -> bool:
     return any(f["type"] == "coverage-gap" for r in results for f in r["findings"])
-
-
-def exit_code_for(results: list[dict]) -> int:
-    """
-    Non-zero if ANY coverage-gap exists, independent of severity —
-    this is deliberate per DECISIONS.md: cache incompleteness must
-    surface as a build-breaking condition on its own, not be masked
-    by an otherwise-clean severity scan.
-    """
-    if has_coverage_gap(results):
-        return 1
-    severity_rank = {"none": 0, "low": 1, "medium": 2, "high": 3, "critical": 4, "unknown": 2}
-    highest = "none"
-    for r in results:
-        for f in r["findings"]:
-            if f["type"] == "CVE":
-                sev = f.get("severity", "unknown")
-                if severity_rank.get(sev, 2) > severity_rank[highest]:
-                    highest = sev
-    return 1 if highest in ("critical", "high") else 0
