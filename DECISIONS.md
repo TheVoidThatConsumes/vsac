@@ -335,3 +335,40 @@ Known limitations (documented, not silently ignored):
   `put_enrichment_entries`, `_freshness_error`), `scan.py`
   (`_extract_cve_findings`), `schema.py` (`_CATEGORY_MAP`,
   `_severity_for`).
+
+## 17. CVSS-derived severity: exact v2/v3/v4 Base scores (VS-I1)
+
+Known-vulnerability severity is derived from the CVSS vector OSV supplies,
+never from substring matching on that vector (the VS-09 "every CVE is INFO"
+bug). Each generation is scored exactly:
+
+- **v2 and v3.x** keep their exact FIRST base-score formulas, unchanged.
+- **v4.0 is now scored exactly (VS-I1)**, replacing the earlier documented
+  conservative severity floor. CVSS v4.0 has no closed-form formula: per
+  the FIRST CVSS v4.0 Specification Document §8.2 ("CVSS v4.0 Scoring
+  using MacroVectors and Interpolation", Tables 24-30), the Base metrics
+  determine a MacroVector (EQ1-EQ6), whose score comes from the 270-entry
+  lookup table of §8.3 (the reference calculator's `cvss_lookup.js`), and
+  a vector inside a MacroVector is scored by subtracting the mean
+  proportional severity distance to the next-lower MacroVector(s). The
+  score is computed with exact rational arithmetic and rounded **half-up**
+  to one decimal (a tie goes to the higher value, per §8.2 step 3
+  "rounded to one decimal place"). FIRST's JavaScript calculator does the
+  same arithmetic in binary floating point, so at an exact tie it can
+  print 0.1 lower; that difference never changes the qualitative severity
+  bucket in practice, and the exact rule is deterministic across
+  platforms. Only Base metrics are parsed: well-formed non-Base segments
+  are ignored exactly as they are for v3's base score (a Base score
+  assumes their worst-case defaults E:A / CR:H / IR:H / AR:H), while
+  structural junk, duplicated metrics, and missing/illegal Base metrics
+  make the vector unparseable. The implementation is
+  `cvss.v4_base_score`.
+- **Unparseable, partial or invalid vectors stay `medium`, never INFO.**
+  "We saw a severity vector and could not read it" must remain visible;
+  `unknown` (-> INFO) is reserved for entries that carry no severity data
+  at all. A valid vector that scores 0.0 still maps to `unknown`/INFO
+  (CVSS qualitative "None"), as before.
+
+- Enforcing sites: `cvss.py` (`v4_base_score`, `_v4_macrovector`,
+  `_V4_MACROVECTOR_SCORES`, `severity_for_vuln`), `schema.py`
+  (`_SEVERITY_MAP`), `tests/test_cvss.py`.

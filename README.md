@@ -33,8 +33,9 @@ Dependency risk scanner for the [Gossamer Suite](https://github.com/TheVoidThatC
 
 Findings cover:
 - **Known CVEs** (via [OSV](https://osv.dev)), with CVSS-derived severity
-  (CVSS v3 is scored exactly; v2 is scored exactly; v4 vectors get a
-  conservative severity floor rather than being ignored)
+  scored exactly for v2, v3.x and v4.0 (v4 uses FIRST's MacroVector
+  lookup plus mean-distance interpolation, exact arithmetic and half-up
+  rounding, per the CVSS v4.0 spec)
 - **Actively exploited CVEs** (CISA KEV), emitted as a separate HIGH
   finding with category `actively-exploited` and KEV provenance
 - **EPSS probability** (FIRST.org), attached to the CVE finding as its
