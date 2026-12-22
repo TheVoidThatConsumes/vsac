@@ -212,8 +212,24 @@ def test_vs26_editable_local_project_is_named(tmp_path):
     )
     req = _req(tmp_path, "-e ./localproj\n")
     packages, notes = parsers.parse_requirements_with_notes(req)
-    assert packages == [("local-proj", "1.2.3")]
-    assert notes == []
+    if parsers._load_toml_module() is None:
+        # Python 3.10 without tomli: must be an explicit note, never silence.
+        assert packages == []
+        assert any("TOML parser" in n for n in notes)
+    else:
+        assert packages == [("local-proj", "1.2.3")]
+        assert notes == []
+
+
+def test_vs26_editable_pyproject_without_toml_parser_is_noted(tmp_path, monkeypatch):
+    project = tmp_path / "localproj"
+    project.mkdir()
+    (project / "pyproject.toml").write_text('[project]\nname = "x"\nversion = "1"\n')
+    req = _req(tmp_path, "-e ./localproj\n")
+    monkeypatch.setattr(parsers, "_load_toml_module", lambda: None)
+    packages, notes = parsers.parse_requirements_with_notes(req)
+    assert packages == []
+    assert any("no TOML parser" in n for n in notes)
 
 
 def test_vs26_editable_without_identity_is_noted_not_dropped(tmp_path):

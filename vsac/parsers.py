@@ -211,18 +211,35 @@ def _parse_path_requirement(line: str) -> Optional[tuple[str, Optional[str]]]:
     return _parse_archive_name(Path(path_part).name)
 
 
+def _load_toml_module():
+    """
+    The TOML reader: stdlib tomllib on Python 3.11+, else the optional
+    tomli backport, else None (Python 3.10 without tomli).
+
+    Callers must treat None as an explicit limitation -- a ParseError or a
+    coverage note -- never as "this manifest has no dependencies". That
+    silent-empty distinction is exactly what VS-26 was about.
+    """
+    try:
+        import tomllib
+        return tomllib
+    except ImportError:
+        try:
+            import tomli
+            return tomli
+        except ImportError:
+            return None
+
+
 def _project_identity(project_dir: Path) -> Optional[tuple[str, Optional[str]]]:
     """name/version of a local project, from pyproject.toml or setup.cfg."""
     pyproject = project_dir / "pyproject.toml"
     if pyproject.exists():
-        try:
-            import tomllib
-        except ImportError:
-            tomllib = None
-        if tomllib is not None:
+        toml = _load_toml_module()
+        if toml is not None:
             try:
-                data = tomllib.loads(_read_text(pyproject, "pyproject.toml"))
-            except (ParseError, tomllib.TOMLDecodeError):
+                data = toml.loads(_read_text(pyproject, "pyproject.toml"))
+            except (ParseError, toml.TOMLDecodeError):
                 data = {}
             project = data.get("project")
             if isinstance(project, dict) and isinstance(project.get("name"), str):
@@ -285,9 +302,16 @@ def _parse_editable(spec: str, base_dir: Path, notes: list[str]) -> Optional[tup
         identity = _project_identity(target_path)
         if identity:
             return identity
-        notes.append(
-            f"editable local project has no discoverable name/version and was not assessed: {spec}"
-        )
+        if (target_path / "pyproject.toml").exists() and _load_toml_module() is None:
+            notes.append(
+                f"editable local project has a pyproject.toml but no TOML parser is "
+                f"available on this Python (install tomli or use Python 3.11+); "
+                f"not assessed: {spec}"
+            )
+        else:
+            notes.append(
+                f"editable local project has no discoverable name/version and was not assessed: {spec}"
+            )
         return None
 
     notes.append(f"editable requirement target does not exist and was not assessed: {spec}")
@@ -498,13 +522,11 @@ def parse_pyproject(project_path) -> list[tuple[str, Optional[str]]]:
     scope creep that applies to Poetry).
 
     accept a directory (containing pyproject.toml) or the file itself.
-    Python 3.10 note: stdlib tomllib only exists on 3.11+, so on 3.10
-    this is a ParseError, not a silent empty scan.
+    TOML note: stdlib tomllib exists on 3.11+; on 3.10 the optional tomli
+    backport is used if installed, otherwise this is a ParseError, not a
+    silent empty scan.
     """
-    try:
-        import tomllib
-    except ImportError:
-        tomllib = None
+    toml = _load_toml_module()
 
     path = Path(project_path)
     pyproject_path = path / "pyproject.toml" if path.is_dir() else path
@@ -512,18 +534,18 @@ def parse_pyproject(project_path) -> list[tuple[str, Optional[str]]]:
     if not pyproject_path.exists():
         raise ParseError(f"File not found: {pyproject_path}")
 
-    if tomllib is None:
+    if toml is None:
         raise ParseError(
-            f"Cannot parse {pyproject_path}: Python < 3.11 has no built-in TOML parser "
-            f"(tomllib), and VSac does not add a third-party TOML dependency for this. "
-            f"Use a requirements.txt export instead."
+            f"Cannot parse {pyproject_path}: this Python has no TOML parser "
+            f"(tomllib on 3.11+, or the tomli backport), and VSac does not require "
+            f"a third-party TOML dependency. Use a requirements.txt export instead."
         )
 
     raw_text = _read_text(pyproject_path, "pyproject.toml")
 
     try:
-        data = tomllib.loads(raw_text)
-    except tomllib.TOMLDecodeError as e:
+        data = toml.loads(raw_text)
+    except toml.TOMLDecodeError as e:
         raise ParseError(f"Could not parse {pyproject_path} as TOML: {e}")
 
     project = data.get("project", {})
@@ -644,32 +666,28 @@ def parse_rust_project(project_path) -> list[tuple[str, Optional[str]]]:
     fallback — a real range if no lockfile exists yet).
 
     Accepts the project directory or either file. Raises ParseError (not
-    a silent []) for an unreadable/truncated lockfile, and for the
-    Python-3.10-no-tomllib case when a Cargo manifest exists.
+    a silent []) for an unreadable/truncated lockfile, and when a Cargo
+    manifest exists but this Python has no TOML parser (tomllib on 3.11+,
+    or the optional tomli backport on 3.10).
     """
-    try:
-        import tomllib
-    except ImportError:
-        # Python < 3.11 has no built-in TOML parser and we don't want to
-        # force a third-party dependency just for this fallback path.
-        tomllib = None
+    toml = _load_toml_module()
 
     project_root = _project_root(project_path)
     lock_file = project_root / "Cargo.lock"
     toml_file = project_root / "Cargo.toml"
 
-    if (lock_file.exists() or toml_file.exists()) and tomllib is None:
+    if (lock_file.exists() or toml_file.exists()) and toml is None:
         raise ParseError(
-            f"Cannot parse Cargo manifests under {project_root}: Python < 3.11 has no "
-            f"built-in TOML parser (tomllib), and VSac does not add a third-party TOML "
-            f"dependency for this."
+            f"Cannot parse Cargo manifests under {project_root}: this Python has no "
+            f"TOML parser (tomllib on 3.11+, or the tomli backport), and VSac does not "
+            f"require a third-party TOML dependency."
         )
 
-    if lock_file.exists() and tomllib:
+    if lock_file.exists() and toml:
         raw = _read_text(lock_file, "Cargo.lock")
         try:
-            data = tomllib.loads(raw)
-        except tomllib.TOMLDecodeError as e:
+            data = toml.loads(raw)
+        except toml.TOMLDecodeError as e:
             raise ParseError(f"Could not parse {lock_file} (truncated or invalid TOML): {e}")
 
         if data:
@@ -682,11 +700,11 @@ def parse_rust_project(project_path) -> list[tuple[str, Optional[str]]]:
             if packages:
                 return sorted(packages.items())
 
-    if toml_file.exists() and tomllib:
+    if toml_file.exists() and toml:
         raw = _read_text(toml_file, "Cargo.toml")
         try:
-            data = tomllib.loads(raw)
-        except tomllib.TOMLDecodeError as e:
+            data = toml.loads(raw)
+        except toml.TOMLDecodeError as e:
             raise ParseError(f"Could not parse {toml_file} (truncated or invalid TOML): {e}")
 
         packages = {}

@@ -42,6 +42,7 @@ dev = [
     "pytest>=8.0",
     "jsonschema>=4.0",
     "setuptools>=77",
+    "tomli>=1.1.0; python_version < '3.11'",
 ]
 release = [
     "build",

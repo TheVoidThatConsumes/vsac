@@ -67,8 +67,9 @@ Manifest support:
 - **PyPI**: `requirements*.txt`, `pyproject.toml` PEP 621
   `[project.dependencies]`. Poetry-style pyproject is recognized but
   declined (reported as a non-scored finding, not crashed on).
-  Python 3.10 note: stdlib `tomllib` only exists on 3.11+, so TOML
-  manifests are a parse error on 3.10 (use a requirements export).
+  Python 3.10 note: stdlib `tomllib` only exists on 3.11+; install the
+  `tomli` backport to parse TOML manifests there (otherwise they are an
+  explicit parse error, never a silently empty scan).
 - **npm**: `package-lock.json` (preferred) or `package.json`.
 - **rust**: `Cargo.lock` (preferred) or `Cargo.toml`.
 
