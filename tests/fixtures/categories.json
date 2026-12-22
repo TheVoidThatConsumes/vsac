@@ -13,7 +13,7 @@
     { "slug": "pipeline-file-change", "description": "A tracked pipeline file changed from baseline in a way not captured by any more specific pipewatch finding in the same run, including cases where the current version could not be parsed for step-level analysis. Fallback-only signal -- must not fire alongside a more specific finding for the same file in the same run, to avoid double-counting a single change as multiple findings.", "used_by": ["pipewatch"] },
     { "slug": "workflow-step-tampering", "description": "An individual workflow step was added, removed, or had its fingerprint changed relative to baseline.", "used_by": ["pipewatch"] },
     { "slug": "self-hosted-runner", "description": "Workflow runs on a self-hosted runner, which carries different trust assumptions than GitHub-hosted runners (persistent state, broader network/infra access, outside GitHub's isolation guarantees). Presence-based, not drift-based.", "used_by": ["pipewatch"] },
-    { "slug": "config-drift", "description": "Security-sensitive configuration changed from its known-good baseline.", "used_by": ["molt"] },
+    { "slug": "config-drift", "description": "Security-sensitive configuration changed from its known-good baseline.", "used_by": ["molt", "wyrm"] },
     { "slug": "artifact-integrity", "description": "Build output does not match what the pipeline claims to have produced.", "used_by": ["molt"] },
     { "slug": "known-vulnerability", "description": "Dependency has a published CVE.", "used_by": ["vsac"] },
     { "slug": "actively-exploited", "description": "Vulnerability confirmed under active exploitation (e.g. CISA KEV).", "used_by": ["vsac"] },
@@ -24,10 +24,11 @@
     { "slug": "dependency-stale", "description": "No release activity for an extended period (as of last refresh) -- a hygiene signal, not a security finding on its own.", "used_by": ["vsac"] },
     { "slug": "lookup-error", "description": "A refresh-time fetch (OSV or registry) failed and was recorded in cache -- data is unavailable, not clean. Also used for a recognized-but-unsupported dependency manifest format (e.g. Poetry-style pyproject.toml), where VSac knows a manifest is present but cannot parse it.", "used_by": ["vsac"] },
     { "slug": "coverage-gap", "description": "The tool had nothing to evaluate against for this target (e.g. no local-cache entry, no baseline configured). Not a severity-scale finding; always forces a non-zero exit and is excluded from aggregate/rollup scores.", "used_by": ["vsac", "pipewatch", "wyrm"] },
-    { "slug": "network-threat", "description": "A network intrusion-detection signature fired (Suricata alert) with no more specific network category.", "used_by": ["ocelli"] },
+    { "slug": "network-threat", "description": "A network intrusion-detection signature fired (Suricata alert) with no more specific network category.", "used_by": ["ocelli", "wyrm"] },
+    { "slug": "wireless-intrusion", "description": "802.11 management-frame attack or anomaly (deauth/disassoc flood, rogue AP, evil twin, PMF downgrade, WPS brute force).", "used_by": ["wyrm"] },
     { "slug": "network-exfiltration", "description": "Traffic consistent with data exfiltration or sensitive-information disclosure over the network.", "used_by": ["ocelli"] },
     { "slug": "network-privilege-escalation", "description": "Network activity indicating an attempt to gain elevated privileges.", "used_by": ["ocelli"] },
-    { "slug": "network-scan", "description": "Reconnaissance or port/network scanning detected.", "used_by": ["ocelli"] },
+    { "slug": "network-scan", "description": "Reconnaissance or port/network scanning detected.", "used_by": ["ocelli", "wyrm"] },
     { "slug": "malware-traffic", "description": "Traffic associated with malware or a network trojan.", "used_by": ["ocelli"] }
   ]
 }
