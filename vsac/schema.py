@@ -14,6 +14,11 @@ categories.json (known-vulnerability, actively-exploited, dependency-
 outdated, dependency-stale, lookup-error, coverage-gap) -- locked, see
 DECISIONS.md.
 
+Digest-tier findings (a match in the signed threat-feed snapshot) are a
+special case: their category (known-vulnerability or malicious-package) and
+severity come from the validated snapshot entry itself, not from a static
+per-type table.
+
 SEVERITY ON ADVISORY FINDINGS: known-vulnerability derives its severity
 straight from cached OSV data. actively-exploited (KEV) is locked HIGH: it
 is a fact independent of the CVE's CVSS bucket. The remaining categories
@@ -55,6 +60,7 @@ _CATEGORY_MAP = {
     ("lookup_error", None): "lookup-error",
     ("enrichment_error", None): "lookup-error",
     ("coverage-gap", None): "coverage-gap",
+    ("digest", None): "known-vulnerability",  # fallback; the entry's category wins
 }
 
 # short code used in the id's middle segment, e.g. VS-CVE-001
@@ -67,7 +73,13 @@ _ID_CODE_MAP = {
     ("lookup_error", None): "LOOKUP",
     ("enrichment_error", None): "ENRICH",
     ("coverage-gap", None): "GAP",
+    ("digest", None): "DIGEST",
 }
+
+# A digest-tier finding's category comes from the (validated) snapshot entry,
+# never from arbitrary text: only the two registered slugs below can reach
+# the envelope.
+_DIGEST_CATEGORIES = {"known-vulnerability", "malicious-package"}
 
 _SEVERITY_MAP = {
     "critical": "CRITICAL",
@@ -92,6 +104,11 @@ _ADVISORY_SEVERITY = {
 
 
 def _category_for(finding: dict) -> str:
+    if finding["type"] == "digest":
+        # The snapshot entry says whether this is a known vulnerability or a
+        # malicious package; anything else collapses to the safe default.
+        category = finding.get("category")
+        return category if category in _DIGEST_CATEGORIES else "known-vulnerability"
     key = (finding["type"], finding.get("id"))
     if key not in _CATEGORY_MAP:
         key = (finding["type"], None)
@@ -117,6 +134,10 @@ def _severity_for(finding: dict) -> str:
     shouldn't be ignorable as pure noise.
     """
     if finding["type"] == "CVE":
+        return _SEVERITY_MAP.get(finding.get("severity", "unknown"), "INFO")
+    if finding["type"] == "digest":
+        # The snapshot's own severity, already validated to the known set
+        # when the document was loaded.
         return _SEVERITY_MAP.get(finding.get("severity", "unknown"), "INFO")
     if finding["type"] == "KEV":
         # KEV presence is an actively-exploited fact, not a CVSS bucket:
@@ -165,6 +186,8 @@ def _is_non_scored(finding: dict) -> bool:
 
 def _title_for(finding: dict, name: str, version: Optional[str]) -> str:
     pkg = f"{name}=={version}" if version else name
+    if finding["type"] == "digest":
+        return f"{finding.get('id', 'threat-feed entry')} in {pkg}"
     if finding["type"] == "CVE":
         return f"{finding.get('id', 'CVE')} in {pkg}"
     if finding["type"] == "KEV":
@@ -241,6 +264,11 @@ def to_findings(scan_results: list[dict], ecosystem: str = "PyPI") -> list[dict]
                 envelope_finding["fixed"] = f["fixed"]
             if f.get("source"):
                 envelope_finding["source"] = f["source"]
+            if f.get("type") == "digest":
+                # Native fields: the feed's advisory id and the matched
+                # artifact digest. They never replace the envelope's own id.
+                envelope_finding["advisory_id"] = f.get("advisory_id") or f.get("id")
+                envelope_finding["digest"] = f.get("digest")
             # Named, bounded signal observations (slopsquatting metadata
             # heuristics): a native field, kept as a list of
             # {name, state, observation} dicts so each signal stays

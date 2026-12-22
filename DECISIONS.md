@@ -442,3 +442,101 @@ Locked rules:
   `_provenance_signal`, `_name_collision_signal`, `evaluate`), `scan.py`
   (not-found signal), `schema.py` (`signals` passthrough), `cache.py`
   (`_validate_registry_meta`), `tests/test_slopsquat.py`.
+
+## 19. Digest-tier snapshot consumer (VS-I4)
+
+`vsac scan --digest <snapshot>` consumes a signed threat-feed snapshot. The
+snapshot **format is provisional and owned by the threat-feed track**
+(`gossamer-threat-feed`); the consumer side -- validation, signature
+verification, matching, finding translation -- is ours
+(`vsac/digest.py`). This is a local-file consumer only: `scan` still never
+touches the network (§1); verifying the signature runs the local
+`ssh-keygen` binary, which is not a network call.
+
+Format and validation (fail-closed):
+
+- **Versioned.** `format_version` is required. A newer version is refused
+  with a "written for a newer snapshot format" error, exactly like a newer
+  cache document (§12) -- never guessed at.
+- **Strictly type-checked and bounded.** Every interpreted entry field is
+  checked; interpreted strings are capped (`MAX_STRING_LEN`), entries are
+  capped (`MAX_ENTRIES`), and the whole file is capped
+  (`MAX_SNAPSHOT_BYTES`; unknown fields are bounded by it too). Remote
+  input stays bounded even when signed -- and `--allow-unsigned` exists,
+  which makes the snapshot untrusted input.
+- **Digests canonicalized.** Accepted as bare or `sha256:`-prefixed hex in
+  any case; stored/compared as lowercase 64-hex with no prefix.
+- **Unknown fields preserved but ignored.** The parsed entry keeps them;
+  nothing interprets them.
+- **One malformed entry rejects the whole document.** Silently skipping it
+  could hide exactly the entry that matters. There is no per-entry
+  partial-trust mode.
+- **Duplicate object keys are rejected.** Python's JSON parser is
+  last-wins while other parsers are first-wins; a document that means two
+  different things to two consumers is a parser differential, so it is
+  refused (`object_pairs_hook`). Hostile JSON that the parser itself
+  refuses (a 5000-digit integer on 3.11+, invalid UTF-8, deep nesting) is a
+  clean `SnapshotError`, never a bare traceback.
+
+Signature:
+
+- The detached signature is `<snapshot>.sig` (OpenSSH, namespace `file`),
+  verified with `ssh-keygen -Y verify -f <allowed_signers> -I <principal>
+  -n file -s <snapshot>.sig < <snapshot>`.
+- **Default is no trust anchor: refuse.** `--allowed-signers FILE` enables
+  verification; `--allow-unsigned` is the explicit, documented opt-out
+  (insecure, local testing). There is no implicit "unsigned is fine".
+- The principal defaults to the first principal in allowed_signers and is
+  overridable with `--signer-identity`; allowed_signers may use a wildcard
+  principal instead.
+- **Fail closed with exit 2** for: missing ssh-keygen, missing `.sig`,
+  missing allowed_signers, bad signature, verifier timeout/OSError. A
+  signature is never assumed good.
+- Verification runs **before JSON is parsed** -- the signature covers the
+  raw bytes, and a hostile file never reaches the parser first.
+
+Expiry:
+
+- `generated_at` older than `MAX_AGE_DAYS` (30, the cache's window, §12) is
+  refused with exit 2 -- the documented choice is **fail, not warn**: stale
+  threat intel silently producing "no match" is a false clean. A
+  `generated_at` more than a day in the future is refused too (clock skew,
+  same tolerance as `cache._freshness_error`).
+
+Matching and findings:
+
+- Exact match: canonical ecosystem + normalized package name + exact
+  version string (no semver normalization -- a wrong equivalence guess is
+  worse than a miss). Ecosystem aliases map to VSac's labels
+  (`crates.io`/`cargo` -> `rust`); names reuse `cache.normalize_name`.
+- Digest match: the entry's canonical sha256 equals an artifact digest
+  supplied by the caller. Manifest scanning has no artifact digests yet,
+  so this is a library-level capability today, not a CLI input.
+- A match becomes one finding per entry id, carrying the snapshot's own
+  severity/id/summary/source, category `known-vulnerability` by default or
+  `malicious-package` when the entry declares it (both registered slugs;
+  anything else collapses to the default). No match -> no finding.
+  Snapshot findings are scored, so `--gate` applies normally; they are
+  independent of cache state (a known-bad package is reported even when
+  OSV data was never refreshed).
+- **`malicious-package` is floored at HIGH.** A confirmed-malicious
+  package is an active compromise, so a feed cannot downgrade it below the
+  default gate with `severity: low`; every other category stays
+  feed-controlled. `known-vulnerability` findings use the feed's severity
+  as-is.
+- **Human output treats feed strings as untrusted display text.** Control
+  characters (ANSI escapes included) are escaped and lone surrogates
+  replaced before printing -- `json.dumps` already does the equivalent for
+  the JSON path.
+- **`vsac sbom` does not accept `--digest`.** Its stdout is the BOM
+  document, not a findings envelope (§11), and CycloneDX and SPDX 2.3 have
+  no common vulnerability channel -- accepting the flag for one format and
+  ignoring it for the other would be worse than not accepting it.
+
+- Enforcing sites: `digest.py` (`load_verified_snapshot`, `_parse_snapshot`,
+  `validate_snapshot`, `_validate_entry`, `verify_signature`,
+  `_ssh_keygen_verify`, `SnapshotIndex`, `entry_matches`, `findings_for`),
+  `cli.py` (`cmd_scan`, `--digest`,
+  `--allowed-signers`, `--allow-unsigned`, `--signer-identity`),
+  `schema.py` (`_category_for`, `_severity_for`, digest native fields),
+  `tests/test_digest.py`.

@@ -3,12 +3,15 @@
 Dependency risk scanner for the [Gossamer Suite](https://github.com/TheVoidThatConsumes/gossamer-suite).
 
 > **Status: early / 0.x.** VSac's local-scan tier (CVE scanning +
-> slopsquatting detection), SBOM export, and the first digest-tier signals
-> (CISA KEV + EPSS enrichment) are implemented and covered by a pytest
-> suite (with CI). **OSSF Malicious Packages correlation, composite risk
-> scoring/`--explain-score`, and license-compliance checking are not yet
-> implemented.** See [Roadmap](#roadmap) before depending on this for
-> anything beyond CVE/slopsquat scanning, enrichment, and SBOM export.
+> slopsquatting detection), SBOM export, the first digest-tier signals
+> (CISA KEV + EPSS enrichment), and the digest-tier consumer for signed
+> threat-feed snapshots (`--digest`) are implemented and covered by a
+> pytest suite (with CI). The threat feed itself is a separate track
+> (`gossamer-threat-feed`), not part of this repo. **OSSF Malicious
+> Packages correlation, composite risk scoring/`--explain-score`, and
+> license-compliance checking are not yet implemented.** See
+> [Roadmap](#roadmap) before depending on this for anything beyond
+> CVE/slopsquat scanning, enrichment, snapshot matching, and SBOM export.
 
 ## What it does today
 
@@ -20,9 +23,11 @@ Dependency risk scanner for the [Gossamer Suite](https://github.com/TheVoidThatC
   the failures are also recorded in the cache and surface on the next
   scan), `2` if there is nothing to refresh or the manifest is a usage
   error.
-- `vsac scan <target> [--json] [--gate SEVERITY]` — evaluates cached
-  data and reports findings. **Never makes a network call**, by design —
-  see [Design](#design-network-isolation) below.
+- `vsac scan <target> [--json] [--gate SEVERITY] [--digest SNAPSHOT]` —
+  evaluates cached data and reports findings. **Never makes a network
+  call**, by design — see [Design](#design-network-isolation) below.
+  `--digest` additionally matches packages against a signed, local
+  threat-feed snapshot (see [Digest-tier snapshot](#digest-tier-snapshot---digest)).
 - `vsac sbom <target> [--format cyclonedx|spdx]` — emits an SBOM
   (CycloneDX 1.7, or SPDX 2.3 JSON) from the dependency manifest, printed
   as JSON on stdout. **Never makes a network call**: license fields are
@@ -52,6 +57,11 @@ Findings cover:
   signal is listed on the finding (`signals`: name + observation), never
   collapsed into one opaque score; a name missing from the registry stays
   the strongest signal
+- **Threat-feed snapshot matches** (`--digest`) — packages matching a
+  signed snapshot entry by ecosystem + normalized name + exact version
+  (or artifact digest), reported with the entry's own severity, id,
+  summary and source, as `known-vulnerability` or (when the entry says
+  so) `malicious-package`
 - **Lookup/coverage signals** — refresh failures, unusable or expired
   cache entries, unpinned dependencies OSV cannot assess, and packages
   missing from the cache. Missing KEV/EPSS data is *not* one of these:
@@ -71,6 +81,7 @@ pip install vsac
 vsac refresh .
 vsac scan .
 vsac scan . --gate MEDIUM --json
+vsac scan . --digest threat-feed-snapshot.json --allowed-signers allowed_signers
 vsac sbom .                          # CycloneDX 1.7 JSON on stdout
 vsac sbom requirements.txt --format spdx   # or SPDX 2.3 JSON
 
@@ -116,16 +127,78 @@ fake clean result.
 `vsac sbom`: `0` success, `2` manifest/usage error (its stdout is the BOM,
 not a finding envelope). See `DECISIONS.md` for the full rationale.
 
+## Digest-tier snapshot (`--digest`)
+
+`vsac scan <target> --digest <snapshot>` is the consumer side of the digest
+tier: it matches scanned packages against entries in a locally stored
+threat-feed snapshot. It stays offline (the snapshot is a local file) and is
+entirely opt-in: without `--digest`, behavior is unchanged.
+
+The snapshot format is provisional and owned by the threat-feed track
+(`gossamer-threat-feed`); the consumer-side validation is VSac's:
+
+```json
+{
+  "format_version": 1,
+  "generated_at": "2026-12-22T00:00:00Z",
+  "entries": [
+    {
+      "ecosystem": "PyPI", "name": "requests", "version": "2.31.0",
+      "digest": "sha256:<64 hex>", "severity": "HIGH",
+      "id": "VS-FEED-0001", "summary": "…", "source": "…",
+      "category": "known-vulnerability"
+    }
+  ]
+}
+```
+
+- **Strict validation.** `format_version` is required (a newer version is
+  refused, never guessed at), every field is type-checked, strings are
+  capped at 4096 characters, entries at 100 000 and the file at 64 MiB.
+  Digests are canonicalized to lowercase bare sha256 hex (`sha256:` prefix
+  and uppercase accepted on input). Unknown fields are preserved but
+  ignored. One malformed entry rejects the whole document.
+- **Signed, or explicitly not.** The document's detached OpenSSH signature
+  is `<snapshot>.sig`, verified with:
+
+  ```bash
+  ssh-keygen -Y verify -f allowed_signers -I <principal> -n file \
+      -s snapshot.json.sig < snapshot.json
+  ```
+
+  `--allowed-signers FILE` provides the trust anchor; the principal
+  defaults to the first principal in that file and can be set with
+  `--signer-identity`. Without an allowed_signers file the scan refuses to
+  use the snapshot unless you pass `--allow-unsigned` (insecure, meant for
+  local testing). A missing `ssh-keygen`, missing `.sig`, bad signature, or
+  verifier timeout fails closed with exit `2`; a signature is never assumed
+  good.
+- **Expiry.** A snapshot whose `generated_at` is older than 30 days (the
+  same freshness window as the cache) is refused with exit `2`, as is one
+  dated more than a day in the future. Stale threat intel is never silently
+  trusted as current.
+- **Matching.** An entry matches when ecosystem and normalized package name
+  are equal and versions are exactly equal (no semver normalization), or
+  when an artifact digest matches the entry's sha256. Each match becomes a
+  finding carrying the entry's severity/id/summary and source; no match
+  produces no finding. Snapshot findings are scored, so `--gate` applies
+  normally. Manifest scanning has no artifact digests yet, so digest
+  matching is currently a library-level capability.
+- `vsac sbom` does not take `--digest`: its stdout is the BOM document, not
+  a findings envelope, and CycloneDX and SPDX 2.3 have no common
+  vulnerability channel (see `DECISIONS.md` §19).
+
 ## Design: network isolation
 
 `vsac scan` never makes a live network call, full stop — not even to
 OSV, CISA, or FIRST.org. All vulnerability, registry, and KEV/EPSS data
 comes from a local cache, written only by the separate `vsac refresh`
-command. This is deliberate and tested: plain `import vsac` does not
-load `requests` at all; it's only pulled in when `refresh` is explicitly
-invoked. Cache entries are versioned, validated on read, and expire
-after 30 days (a refresh is required rather than silently trusting
-stale data). Enrichment lives in its own `KEV.json`/`EPSS.json` cache
+command; `--digest` reads a local snapshot file and, for its signature,
+runs the local `ssh-keygen` binary (not a network call). This is
+deliberate and tested: plain `import vsac` does not load `requests` at
+all; it's only pulled in when `refresh` is explicitly invoked. Cache
+entries are versioned, validated on read, and expire after 30 days (a
+refresh is required rather than silently trusting stale data). Enrichment lives in its own `KEV.json`/`EPSS.json` cache
 documents under the same rules; an expired or malformed enrichment entry
 is reported as an INFO lookup-error, never read as "not exploited" or
 "EPSS 0".
@@ -148,9 +221,11 @@ Per the Gossamer Suite's design ledger, in order:
 1. ~~Local CVE scanning (OSV-derived local cache)~~ done
 2. ~~Slopsquatting detection (name patterns + registry-metadata signals)~~ done
 3. ~~SBOM generation (CycloneDX 1.7 / SPDX 2.3)~~ done
-4. Digest tier: ~~CISA KEV + EPSS enrichment~~ done; OSSF Malicious
-   Packages correlation, composite risk scoring, `--explain-score`
-   still pending
+4. Digest tier: ~~CISA KEV + EPSS enrichment~~ done; ~~signed
+   threat-feed snapshot consumer (`--digest`)~~ done (consumer side —
+   the feed itself is the separate `gossamer-threat-feed` track); OSSF
+   Malicious Packages correlation, composite risk scoring,
+   `--explain-score` still pending
 5. License compliance (advisory-only)
 
 ## Credit

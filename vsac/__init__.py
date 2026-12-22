@@ -17,10 +17,12 @@ runpy RuntimeWarning ("found in sys.modules ... prior to execution").
 from ._version import __version__
 from . import cache
 from . import cvss
+from . import digest
 from . import scan
 from . import slopsquat
 from . import parsers
 from . import sbom
 from . import schema
 
-__all__ = ["__version__", "cache", "cvss", "scan", "slopsquat", "parsers", "sbom", "schema"]
+__all__ = ["__version__", "cache", "cvss", "digest", "scan", "slopsquat",
+           "parsers", "sbom", "schema"]

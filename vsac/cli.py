@@ -33,7 +33,7 @@ import sys
 from pathlib import Path
 from typing import Optional
 
-from . import cache, parsers, sbom, scan, schema
+from . import cache, digest, parsers, sbom, scan, schema
 from ._version import __version__
 
 # The manifest files recognised per ecosystem, in preference order. Used by
@@ -242,6 +242,15 @@ def cmd_refresh(args: argparse.Namespace) -> int:
 
 
 def cmd_scan(args: argparse.Namespace) -> int:
+    if args.digest is None and (args.allowed_signers or args.allow_unsigned
+                                or args.signer_identity):
+        print("[!] --allowed-signers/--allow-unsigned/--signer-identity "
+              "require --digest", file=sys.stderr)
+        return 2
+    if args.signer_identity and not args.allowed_signers:
+        print("[!] --signer-identity requires --allowed-signers", file=sys.stderr)
+        return 2
+
     try:
         targets, declined = _detect_targets(args.target, args.ecosystem,
                                             resolve_installed=not args.no_resolve_installed)
@@ -252,6 +261,27 @@ def cmd_scan(args: argparse.Namespace) -> int:
     if not targets and not declined:
         print(f"[!] No packages found in {args.target}", file=sys.stderr)
         return 2
+
+    # Opt-in digest tier: the snapshot is local input, so this stays
+    # offline. Verification happens before any JSON is parsed, and every
+    # failure (unsigned, bad signature, malformed, expired) is exit 2.
+    digest_index = None
+    if args.digest is not None:
+        try:
+            snapshot = digest.load_verified_snapshot(
+                args.digest,
+                allowed_signers=args.allowed_signers,
+                allow_unsigned=args.allow_unsigned,
+                identity=args.signer_identity,
+            )
+        except digest.SnapshotError as e:
+            print(f"[!] {e}", file=sys.stderr)
+            return 2
+        # One index for the whole run, not one normalized scan per package.
+        digest_index = digest.SnapshotIndex(snapshot["entries"])
+        if args.allowed_signers is None:
+            print(f"[!] --allow-unsigned: snapshot signature NOT verified "
+                  f"({args.digest})", file=sys.stderr)
 
     cache_dir = Path(args.cache_dir) if args.cache_dir else cache.DEFAULT_CACHE_DIR
 
@@ -272,6 +302,11 @@ def cmd_scan(args: argparse.Namespace) -> int:
         scanned = scan.scan_packages(t["packages"], ecosystem=t["ecosystem"], cache_dir=cache_dir)
         for result in scanned:
             result["ecosystem"] = t["ecosystem"]
+            if digest_index is not None:
+                # Independent of cache state: a known-bad package is worth
+                # reporting even when OSV data for it was never refreshed.
+                result["findings"].extend(digest_index.findings_for(
+                    result["name"], result["version"], t["ecosystem"]))
         results.extend(scanned)
 
     for d in declined:
@@ -376,17 +411,41 @@ def cmd_sbom(args: argparse.Namespace) -> int:
     return 0
 
 
+def _safe_text(value: object) -> str:
+    """
+    Render untrusted (feed-controlled) text safely for a terminal.
+
+    Control characters -- notably ANSI escapes -- are escaped so they are
+    displayed instead of executed, and lone surrogates are replaced: a
+    snapshot id containing one would otherwise raise UnicodeEncodeError on
+    a strict UTF-8 stdout. The JSON path needs none of this: json.dumps
+    already escapes both.
+    """
+    out: list[str] = []
+    for ch in str(value):
+        code = ord(ch)
+        if ch in " \t" or ch.isprintable():
+            out.append(ch)
+        elif 0xD800 <= code <= 0xDFFF:
+            out.append("\ufffd")
+        elif code < 0x100:
+            out.append(f"\\x{code:02x}")
+        else:
+            out.append(f"\\u{code:04x}")
+    return "".join(out)
+
+
 def _print_human(report: dict) -> None:
-    print(f"vsac scan — {report['repo']}")
+    print(f"vsac scan — {_safe_text(report['repo'])}")
     print(f"  {report['summary']['total']} finding(s): "
           f"{report['summary']['CRITICAL']} critical, {report['summary']['HIGH']} high, "
           f"{report['summary']['MEDIUM']} medium, {report['summary']['LOW']} low, "
           f"{report['summary']['INFO']} info")
     print()
     for f in report["findings"]:
-        print(f"  [{f['severity']:>8}] {f['id']}  {f['title']}")
+        print(f"  [{f['severity']:>8}] {_safe_text(f['id'])}  {_safe_text(f['title'])}")
         if f.get("description"):
-            print(f"             {f['description']}")
+            print(f"             {_safe_text(f['description'])}")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -414,6 +473,19 @@ def build_parser() -> argparse.ArgumentParser:
     p_scan.add_argument("--gate", choices=["CRITICAL", "HIGH", "MEDIUM", "LOW", "INFO"], default=_DEFAULT_GATE,
                         help=f"Minimum scored severity that fails the scan (default: {_DEFAULT_GATE}). "
                              f"Non-scored findings always fail closed regardless of this.")
+    p_scan.add_argument("--digest", metavar="SNAPSHOT", default=None,
+                        help="Also match packages against a signed threat-feed snapshot "
+                             "(local file; no network). Requires --allowed-signers, "
+                             "or --allow-unsigned to skip verification.")
+    p_scan.add_argument("--allowed-signers", metavar="FILE", default=None,
+                        help="allowed_signers file used to verify the --digest snapshot's "
+                             "detached .sig with ssh-keygen -Y verify")
+    p_scan.add_argument("--signer-identity", metavar="PRINCIPAL", default=None,
+                        help="Signer principal for ssh-keygen -Y verify "
+                             "(default: first principal in --allowed-signers)")
+    p_scan.add_argument("--allow-unsigned", action="store_true",
+                        help="Accept a --digest snapshot without checking its signature "
+                             "(insecure; local testing only)")
     p_scan.set_defaults(func=cmd_scan)
 
     p_sbom = sub.add_parser("sbom", parents=[common],

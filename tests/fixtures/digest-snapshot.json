@@ -1,0 +1,42 @@
+{
+  "format_version": 1,
+  "generated_at": "2026-12-22T00:00:00Z",
+  "feed": "gossamer-threat-feed test fixture",
+  "entries": [
+    {
+      "ecosystem": "PyPI",
+      "name": "requests",
+      "version": "2.31.0",
+      "digest": "sha256:a455365429e6f3fd19b1ca79671da8612354e80640ca15b531c1372adb167005",
+      "severity": "HIGH",
+      "id": "VS-FEED-0001",
+      "summary": "Fixture advisory: requests 2.31.0 is affected by a made-up issue.",
+      "source": "gossamer-threat-feed test fixture",
+      "category": "known-vulnerability",
+      "extra": {
+        "preserved": true
+      }
+    },
+    {
+      "ecosystem": "npm",
+      "name": "lodash",
+      "version": "4.17.21",
+      "digest": "EBD5842D4A3DED91C637D0DA9A1D26DB8C2B35E8FA47B0C125ACAB8226F9E504",
+      "severity": "critical",
+      "id": "VS-FEED-0002",
+      "summary": "Fixture advisory: lodash 4.17.21 is flagged as malicious.",
+      "source": "gossamer-threat-feed test fixture",
+      "category": "malicious-package"
+    },
+    {
+      "ecosystem": "crates.io",
+      "name": "serde",
+      "version": "1.0.0",
+      "digest": "a358fb8a34948ecf82ea8dbbe31ad1b1bab4012d68aef969f75462a6500cf729",
+      "severity": "Medium",
+      "id": "VS-FEED-0003",
+      "summary": "Fixture advisory: serde 1.0.0 is affected by a made-up issue.",
+      "source": "gossamer-threat-feed test fixture"
+    }
+  ]
+}
