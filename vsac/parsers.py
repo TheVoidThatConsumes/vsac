@@ -474,6 +474,28 @@ def dedupe_packages(packages: list[tuple[str, Optional[str]]]) -> list[tuple[str
     return out
 
 
+def resolve_installed_version(name: str) -> Optional[str]:
+    """
+    Concrete version of an already-installed distribution, or None.
+
+    A manifest that only declares a range ("jsonschema>=4.20,<5.0") does
+    not identify an installed version, and OSV matches exact versions.
+    When VSac runs inside the environment being audited (the suite's
+    self-audit does), importlib.metadata is the honest concrete answer.
+    Never invents a version: not installed -> None, which keeps the
+    non-scored unpinned path.
+    """
+    from importlib import metadata
+    try:
+        return metadata.version(name)
+    except metadata.PackageNotFoundError:
+        return None
+    except (ValueError, OSError):
+        # Malformed metadata or an invalid distribution name must never
+        # crash a scan; treat it as "unknown", not as a version.
+        return None
+
+
 def _parse_pep508_dep(dep_str: str) -> Optional[tuple[str, Optional[str]]]:
     """
     Extract (name, version) from a single PEP 508 dependency-specifier

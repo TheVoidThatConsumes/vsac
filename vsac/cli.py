@@ -95,7 +95,19 @@ def _parse_file_with_notes(path: Path, ecosystem: str) -> tuple[list[tuple[str, 
     return _parse_file(path, ecosystem), []
 
 
-def _detect_targets(target: str, ecosystem: Optional[str]) -> tuple[list[dict], list[dict]]:
+def _resolve_installed_versions(packages: list[tuple[str, Optional[str]]]) -> list[tuple[str, Optional[str]]]:
+    """
+    Fill in a concrete version for range/unpinned specs from the running
+    environment. Exact pins are never overridden.
+    """
+    return [
+        (name, version if version is not None else parsers.resolve_installed_version(name))
+        for name, version in packages
+    ]
+
+
+def _detect_targets(target: str, ecosystem: Optional[str],
+                    resolve_installed: bool = False) -> tuple[list[dict], list[dict]]:
     """
     Resolve what to scan from a target path.
 
@@ -123,6 +135,8 @@ def _detect_targets(target: str, ecosystem: Optional[str]) -> tuple[list[dict], 
         except parsers.UnsupportedManifestError as e:
             declined.append({"error": e, "ecosystem": eco, "source": str(source)})
         else:
+            if resolve_installed:
+                packages = _resolve_installed_versions(packages)
             # Exact (name, version) duplicates are collapsed here so every
             # consumer -- scan findings, SBOM components -- sees one entry.
             targets.append({"packages": parsers.dedupe_packages(packages),
@@ -155,7 +169,8 @@ def cmd_refresh(args: argparse.Namespace) -> int:
     from . import refresh  # imported only here -- refresh is the one path allowed to hit the network
 
     try:
-        targets, declined = _detect_targets(args.target, args.ecosystem)
+        targets, declined = _detect_targets(args.target, args.ecosystem,
+                                            resolve_installed=not args.no_resolve_installed)
     except parsers.ParseError as e:
         print(f"[!] {e}", file=sys.stderr)
         return 2
@@ -215,7 +230,8 @@ def cmd_refresh(args: argparse.Namespace) -> int:
 
 def cmd_scan(args: argparse.Namespace) -> int:
     try:
-        targets, declined = _detect_targets(args.target, args.ecosystem)
+        targets, declined = _detect_targets(args.target, args.ecosystem,
+                                            resolve_installed=not args.no_resolve_installed)
     except parsers.ParseError as e:
         print(f"[!] {e}", file=sys.stderr)
         return 2
@@ -374,10 +390,14 @@ def build_parser() -> argparse.ArgumentParser:
     common.add_argument("--cache-dir", default=None, help="Override cache directory")
 
     p_refresh = sub.add_parser("refresh", parents=[common], help="Fetch OSV + registry data into local cache (network)")
+    p_refresh.add_argument("--no-resolve-installed", action="store_true",
+                           help="Do not resolve range/unpinned specs from the running environment")
     p_refresh.set_defaults(func=cmd_refresh)
 
     p_scan = sub.add_parser("scan", parents=[common], help="Evaluate packages against local cache only (no network)")
     p_scan.add_argument("--json", action="store_true", help="Emit finding-envelope-conformant JSON instead of human output")
+    p_scan.add_argument("--no-resolve-installed", action="store_true",
+                        help="Do not resolve range/unpinned specs from the running environment")
     p_scan.add_argument("--gate", choices=["CRITICAL", "HIGH", "MEDIUM", "LOW", "INFO"], default=_DEFAULT_GATE,
                         help=f"Minimum scored severity that fails the scan (default: {_DEFAULT_GATE}). "
                              f"Non-scored findings always fail closed regardless of this.")

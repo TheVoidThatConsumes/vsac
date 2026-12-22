@@ -163,3 +163,54 @@ def test_vs26_editable_project_is_scanned_not_silently_dropped(tmp_path):
     assert code == 1
     assert report["findings"][0]["package"] == "local-proj"
     assert report["findings"][0]["category"] == "coverage-gap"
+
+
+# ---------------------------------------------------------------- installed-version resolution
+
+def test_range_installed_resolves_to_concrete_version(tmp_path, monkeypatch):
+    from vsac import parsers
+    project = tmp_path / "proj"
+    project.mkdir()
+    (project / "requirements.txt").write_text("jsonschema>=4.20,<5.0\n")
+    monkeypatch.setattr(parsers, "resolve_installed_version",
+                        lambda name: "4.26.0" if name == "jsonschema" else None)
+
+    targets, _ = cli._detect_targets(str(project), None, resolve_installed=True)
+    assert targets[0]["packages"] == [("jsonschema", "4.26.0")]
+
+
+def test_range_not_installed_stays_unpinned(tmp_path, monkeypatch):
+    from vsac import parsers
+    project = tmp_path / "proj"
+    project.mkdir()
+    (project / "requirements.txt").write_text("jsonschema>=4.20,<5.0\n")
+    monkeypatch.setattr(parsers, "resolve_installed_version", lambda name: None)
+
+    targets, _ = cli._detect_targets(str(project), None, resolve_installed=True)
+    assert targets[0]["packages"] == [("jsonschema", None)]
+
+
+def test_exact_pin_is_never_overridden_by_installed_version(tmp_path, monkeypatch):
+    from vsac import parsers
+    project = tmp_path / "proj"
+    project.mkdir()
+    (project / "requirements.txt").write_text("jsonschema==4.20.0\n")
+    monkeypatch.setattr(parsers, "resolve_installed_version", lambda name: "4.26.0")
+
+    targets, _ = cli._detect_targets(str(project), None, resolve_installed=True)
+    assert targets[0]["packages"] == [("jsonschema", "4.20.0")]
+
+
+def test_no_resolve_installed_flag_keeps_manifest_version(tmp_path, monkeypatch):
+    from vsac import parsers
+    project = tmp_path / "proj"
+    project.mkdir()
+    (project / "requirements.txt").write_text("jsonschema>=4.20,<5.0\n")
+    monkeypatch.setattr(parsers, "resolve_installed_version", lambda name: "4.26.0")
+
+    code, out, _ = _run(["scan", str(project), "--json", "--cache-dir", str(tmp_path / "cache"),
+                        "--no-resolve-installed"])
+    report = json.loads(out)
+    assert code == 1
+    assert report["findings"][0]["version"] is None
+    assert report["findings"][0]["non_scored"] is True

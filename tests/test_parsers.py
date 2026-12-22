@@ -288,3 +288,10 @@ def test_r9_editable_bare_vcs_resolves_repo_basename(tmp_path):
     assert packages == [("repo", None), ("custom-name", None)]
     assert not {"git", "ssh"} & {name for name, _ in packages}
     assert any("could not be named" in n for n in notes)
+
+
+# ---------------------------------------------------------------- installed-version resolution
+
+def test_resolve_installed_version_uses_real_environment():
+    assert parsers.resolve_installed_version("pytest"), "pytest is installed in the test environment"
+    assert parsers.resolve_installed_version("definitely-not-a-real-package-xyz") is None

@@ -253,3 +253,22 @@ nothing to refresh exits `2` (same "No packages found" usage error as
 scan), and a declined manifest is also `2`.
 
 - Enforcing sites: `refresh.py` (summary counts), `cli.py` (`cmd_refresh`).
+
+## 15. Installed-version resolution for range/unpinned specs
+
+A manifest range (`jsonschema>=4.20,<5.0`) or a bare line does not
+identify one installed version, and OSV matches exact versions. When
+VSac runs inside the environment being audited (the suite self-audit
+does), the honest concrete answer is the installed distribution's
+version via `importlib.metadata.version()`.
+
+- **Default on for `scan` and `refresh`**; `--no-resolve-installed`
+  opts out. `sbom` stays manifest-faithful (it exports what the manifest
+  declares, not what happens to be installed).
+- Exact pins (`==`) are never overridden.
+- Not installed (or unknown) -> the dependency stays unpinned: refresh
+  records `osv_status: "unpinned"` and scan emits a non-scored
+  lookup-error (§4). Never a fake `ok`, never a guessed version.
+
+- Enforcing sites: `parsers.py` (`resolve_installed_version`), `cli.py`
+  (`_resolve_installed_versions`, `_detect_targets`, `--no-resolve-installed`).

@@ -241,3 +241,47 @@ def test_vs12_refresh_with_nothing_to_refresh_is_not_success(tmp_path):
     with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
         code = cli.main(["refresh", str(project), "--cache-dir", str(tmp_path / "cache")])
     assert code == 2
+
+
+# ---------------------------------------------------------------- installed-version resolution
+
+def test_refresh_range_installed_records_concrete_version(tmp_path, monkeypatch):
+    from vsac import parsers
+    project = tmp_path / "proj"
+    project.mkdir()
+    (project / "requirements.txt").write_text("jsonschema>=4.20,<5.0\n")
+    cache_dir = tmp_path / "cache"
+
+    monkeypatch.setattr(parsers, "resolve_installed_version",
+                        lambda name: "4.26.0" if name == "jsonschema" else None)
+    queried = []
+    monkeypatch.setattr(refresh, "_fetch_osv",
+                        lambda name, version, ecosystem="PyPI": (queried.append((name, version)) or ([], "ok")))
+    monkeypatch.setattr(refresh, "_fetch_registry", lambda name, eco: (None, "ok"))
+
+    with contextlib.redirect_stdout(io.StringIO()):
+        code = cli.main(["refresh", str(project), "--cache-dir", str(cache_dir)])
+    assert code == 0
+    assert queried == [("jsonschema", "4.26.0")]
+    assert cache.get_entry("jsonschema", "4.26.0", cache_dir=cache_dir)["osv_status"] == "ok"
+    assert cache.get_entry("jsonschema", None, cache_dir=cache_dir) is None
+
+
+def test_refresh_range_not_installed_records_unpinned_never_ok(tmp_path, monkeypatch):
+    from vsac import parsers
+    project = tmp_path / "proj"
+    project.mkdir()
+    (project / "requirements.txt").write_text("jsonschema>=4.20,<5.0\n")
+    cache_dir = tmp_path / "cache"
+
+    monkeypatch.setattr(parsers, "resolve_installed_version", lambda name: None)
+    monkeypatch.setattr(refresh.requests, "post",
+                        lambda *a, **k: (_ for _ in ()).throw(AssertionError("OSV must not be queried")))
+    monkeypatch.setattr(refresh, "_fetch_registry", lambda name, eco: (None, "ok"))
+
+    with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+        code = cli.main(["refresh", str(project), "--cache-dir", str(cache_dir)])
+    assert code == 0
+    entry = cache.get_entry("jsonschema", None, cache_dir=cache_dir)
+    assert entry["osv_status"] == "unpinned"
+    assert entry["osv_status"] != "ok"

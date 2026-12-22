@@ -75,6 +75,14 @@ Manifest support:
 
 A directory containing several ecosystems is scanned across all of them.
 
+Range-only specs (`jsonschema>=4.20,<5.0`) or unpinned lines: `scan` and
+`refresh` resolve the concrete version from the running environment
+(`importlib.metadata`) by default, because OSV matches exact versions and
+the suite self-audit runs VSac where the dependencies are installed.
+`--no-resolve-installed` opts out. If the package is not installed, the
+dependency stays unpinned and produces a non-scored lookup error — never a
+fake clean result.
+
 ## Exit codes
 
 `vsac scan`:
