@@ -8,4 +8,4 @@ User-Agent) imports it from here. Never hard-code a version literal
 anywhere else in the package.
 """
 
-__version__ = "0.4.2"
+__version__ = "0.5.0"
