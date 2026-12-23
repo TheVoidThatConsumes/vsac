@@ -3,7 +3,8 @@
 Each heuristic is its own named signal with a positive, negative and
 unknown case; malformed registry metadata must yield unknown (never a
 crash, never a false negative); a popular package is never its own
-slopsquat; and a weak signal alone still gates as HIGH.
+slopsquat; and metadata-only suspicion is severity-split: one weak signal
+is MEDIUM, two or more (or a name-based signal) are HIGH.
 """
 
 from __future__ import annotations
@@ -87,14 +88,52 @@ def test_release_cadence_positive_for_publish_burst():
     assert "burst" in signals["release_cadence"]["observation"]
 
 
-def test_release_cadence_positive_for_burst_on_established_package():
-    """Six releases in one week on a 2015 package: the total span is huge,
-    but a sliding 14-day window still sees the burst (the compromise case)."""
+def test_release_cadence_positive_for_recent_burst_on_established_package():
+    """Five releases in one week on a years-old package: the total span is
+    huge, but a sliding 14-day window that reaches the recent period still
+    sees the burst (the takeover case)."""
+    releases = {"0.1": [{"upload_time": old_timestamp(4000)}]}
+    releases.update({f"2.{index}": [{"upload_time": old_timestamp(80 - index * 2)}]
+                     for index in range(5)})
     signals = _by_name(slopsquat.evaluate_signals(
-        "established-pkg",
-        _pypi_meta(releases=_releases(4000, 3998, 3997, 3996, 3995, 3994))))
+        "established-pkg", _pypi_meta(releases=releases)))
     assert signals["release_cadence"]["state"] == "positive"
-    assert "6 release days" in signals["release_cadence"]["observation"]
+    assert "5 release days" in signals["release_cadence"]["observation"]
+
+
+def test_release_cadence_negative_for_historical_burst_from_years_ago():
+    """A final burst years ago is not suspicious now (nothing recent)."""
+    releases = {"0.1": [{"upload_time": old_timestamp(2500)}]}
+    releases.update({f"1.{index}": [{"upload_time": old_timestamp(2000 - index)}]
+                     for index in range(6)})
+    signals = _by_name(slopsquat.evaluate_signals(
+        "abandoned-pkg", _pypi_meta(releases=releases)))
+    assert signals["release_cadence"]["state"] == "negative"
+    assert "historical" in signals["release_cadence"]["observation"]
+
+
+def _jsonschema_like_meta() -> dict:
+    """The 0.5.0 self-audit shape: a 14-year-old canonical package with a
+    historical publish burst, steady releases since, and one maintainer."""
+    releases = {f"1.{index}": [{"upload_time": old_timestamp(4400 - index)}]
+                for index in range(6)}  # burst ~12 years ago
+    releases.update({f"4.{index}": [{"upload_time": old_timestamp(300 - index * 60)}]
+                     for index in range(4)})
+    releases["4.26.0"] = [{"upload_time": old_timestamp(20)}]
+    return _pypi_meta(releases=releases, info={
+        "name": "jsonschema", "author": "Julian Berman", "maintainer": ""})
+
+
+def test_jsonschema_shape_has_no_positive_cadence():
+    meta = _jsonschema_like_meta()
+    signals = _by_name(slopsquat.evaluate_signals("jsonschema", meta))
+    assert signals["release_cadence"]["state"] == "negative"
+    assert signals["package_age"]["state"] == "negative"
+
+
+def test_jsonschema_shape_produces_no_slopsquat_finding():
+    assert [finding for finding in slopsquat.evaluate("jsonschema", _jsonschema_like_meta())
+            if finding["type"] == "slopsquatting"] == []
 
 
 def test_release_cadence_negative_for_spread_out_releases():
@@ -489,12 +528,59 @@ def test_malformed_new_registry_fields_are_rejected_by_cache(tmp_path, ecosystem
 
 # ------------------------------------------------------------------ findings
 
+def _signal_findings(name: str, meta: dict, ecosystem: str = "PyPI") -> list[dict]:
+    return [finding for finding in slopsquat.evaluate(name, meta, ecosystem=ecosystem)
+            if finding["type"] == "slopsquatting" and "signals" in finding]
+
+
+def _positive_names(finding: dict) -> set:
+    return {signal["name"] for signal in finding["signals"] if signal["state"] == "positive"}
+
+
 def test_metadata_finding_lists_every_signal():
     findings = slopsquat.evaluate("fresh-pkg", _pypi_meta(releases=_releases(5)))
     slops = [finding for finding in findings if finding["type"] == "slopsquatting"]
     assert len(slops) == 1
     assert [signal["name"] for signal in slops[0]["signals"]] == SIGNAL_ORDER
     assert any(signal["state"] == "positive" for signal in slops[0]["signals"])
+
+
+def test_single_metadata_signal_finding_is_medium():
+    """One weak metadata signal (low downloads) is MEDIUM, not a HIGH gate failure."""
+    meta = _pypi_meta(releases=_releases(800),
+                      info={"name": "obscure-pkg", "author": "Someone"}, downloads=5)
+    findings = _signal_findings("obscure-pkg", meta)
+    assert len(findings) == 1
+    assert findings[0]["severity"] == "medium"
+    assert _positive_names(findings[0]) == {"downloads"}
+
+
+def test_two_metadata_signals_finding_is_high():
+    releases = {"0.1": [{"upload_time": old_timestamp(4000)}]}
+    releases.update({f"2.{index}": [{"upload_time": old_timestamp(80 - index * 2)}]
+                     for index in range(5)})
+    meta = _pypi_meta(releases=releases,
+                      info={"name": "two-signal", "author": "Someone"}, downloads=5)
+    findings = _signal_findings("two-signal", meta)
+    assert len(findings) == 1
+    assert findings[0]["severity"] == "high"
+    assert _positive_names(findings[0]) == {"release_cadence", "downloads"}
+
+
+def test_name_distance_signal_alone_is_high():
+    findings = _signal_findings(
+        "reqeusts", _pypi_meta(releases=_releases(800),
+                              info={"name": "reqeusts", "author": "Someone"}))
+    assert len(findings) == 1
+    assert findings[0]["severity"] == "high"
+    assert _positive_names(findings[0]) == {"name_distance"}
+
+
+def test_name_collision_signal_alone_is_high():
+    findings = _signal_findings("React", {"name": "React"}, ecosystem="npm")
+    assert len(findings) == 1
+    assert findings[0]["severity"] == "high"
+    assert _positive_names(findings[0]) == {"name_collision"}
 
 
 def test_stale_package_still_emits_supply_chain_finding():
@@ -514,17 +600,30 @@ def test_signals_reach_the_envelope():
     assert findings[0]["category"] == "slopsquatting"
 
 
+def test_medium_severity_hint_reaches_the_envelope():
+    findings = schema.to_findings([{
+        "name": "x", "version": "1.0",
+        "findings": [{"type": "slopsquatting", "severity": "medium", "detail": "d",
+                      "signals": [{"name": "downloads", "state": "positive",
+                                   "observation": "5"}]}],
+    }])
+    assert findings[0]["severity"] == "MEDIUM"
+    assert findings[0]["category"] == "slopsquatting"
+
+
 # --------------------------------------------------------------- end to end
 
-def _scan_json(tmp_path: Path, requirements: str, entries: dict) -> tuple[int, dict]:
-    project = tmp_path / "proj"
+def _scan_json(tmp_path: Path, requirements: str, entries: dict,
+               *extra: str, subdir: str = "proj") -> tuple[int, dict]:
+    project = tmp_path / subdir
     project.mkdir()
     (project / "requirements.txt").write_text(requirements)
     cache_dir = tmp_path / "cache"
     write_cache(cache_dir, "PyPI", entries)
     out = io.StringIO()
     with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
-        code = cli.main(["scan", str(project), "--cache-dir", str(cache_dir), "--json"])
+        code = cli.main(["scan", str(project), "--cache-dir", str(cache_dir), "--json",
+                         *extra])
     return code, json.loads(out.getvalue())
 
 
@@ -542,19 +641,33 @@ def test_not_found_short_circuits_metadata_and_remains_strongest(tmp_path):
     assert code == 1
 
 
-def test_one_weak_metadata_signal_is_still_high_and_gates(tmp_path):
-    """A lone low-weight signal must not silently become clean."""
+def test_one_weak_metadata_signal_is_medium_not_high(tmp_path):
+    """A lone low-weight signal stays visible as MEDIUM instead of a HIGH gate failure."""
     meta = _pypi_meta(releases=_releases(800), info={"name": "obscure-pkg", "author": "Someone"},
                       downloads=5)
-    code, report = _scan_json(tmp_path, "obscure-pkg==1.0\n", {
+    entries = {
         "obscure-pkg@1.0": make_entry("obscure-pkg", "1.0", registry_meta=meta),
-    })
+    }
+    code, report = _scan_json(tmp_path, "obscure-pkg==1.0\n", entries, subdir="high-gate")
     slops = [finding for finding in report["findings"] if finding["category"] == "slopsquatting"]
     assert len(slops) == 1
-    assert slops[0]["severity"] == "HIGH"
+    assert slops[0]["severity"] == "MEDIUM"
     positive = [signal["name"] for signal in slops[0]["signals"] if signal["state"] == "positive"]
     assert positive == ["downloads"]
-    assert code == 1
+    assert code == 0, "MEDIUM must not fail the default HIGH gate"
+
+    code_medium, _report = _scan_json(tmp_path, "obscure-pkg==1.0\n", entries,
+                                      "--gate", "MEDIUM", subdir="medium-gate")
+    assert code_medium == 1, "MEDIUM still participates in the gate when asked"
+
+
+def test_jsonschema_shape_is_not_high_end_to_end(tmp_path):
+    code, report = _scan_json(tmp_path, "jsonschema==4.26.0\n", {
+        "jsonschema@4.26.0": make_entry("jsonschema", "4.26.0",
+                                       registry_meta=_jsonschema_like_meta()),
+    })
+    assert [finding for finding in report["findings"] if finding["severity"] == "HIGH"] == []
+    assert code == 0
 
 
 def test_no_slopsquat_finding_for_a_popular_package(tmp_path):

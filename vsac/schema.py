@@ -26,7 +26,10 @@ have no CVE data to derive severity from, so they use the locked
 default-severity table below (see DECISIONS.md for rationale on each
 choice):
 
-    slopsquatting          HIGH    (active-attack pattern, not hygiene)
+    slopsquatting          HIGH    (active-attack pattern, not hygiene;
+                                    amended for metadata-only findings:
+                                    one weak metadata signal is MEDIUM,
+                                    two or more are HIGH -- see DECISIONS §18)
     dependency-outdated    LOW     (fixed version exists, no active exploit)
     dependency-stale       INFO    (hygiene signal, not security)
     lookup-error           MEDIUM  (blocks real assessment, shouldn't be noise)
@@ -170,6 +173,13 @@ def _severity_for(finding: dict) -> str:
         # Internal status -> envelope severity: conflict MEDIUM, review LOW,
         # unknown INFO (it is a could-not-assess note, not a conflict).
         return _SEVERITY_MAP.get(finding.get("severity", "unknown"), "INFO")
+    if finding["type"] == "slopsquatting":
+        # Amended policy (DECISIONS.md §6/§18): proven absence and
+        # name-based signals are HIGH; a lone weak metadata signal is
+        # MEDIUM; two or more independent metadata signals are HIGH.
+        # Findings without their own severity (not_found, sloppy-name
+        # pattern) keep the advisory default, HIGH.
+        return _SEVERITY_MAP.get(finding.get("severity", ""), "HIGH")
     category = _category_for(finding)
     return _ADVISORY_SEVERITY.get(category, "INFO")
 

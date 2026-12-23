@@ -100,11 +100,30 @@ category (`schema.py` `_ADVISORY_SEVERITY`):
 
 | category          | severity | rationale                                                        |
 |-------------------|----------|------------------------------------------------------------------|
-| slopsquatting     | HIGH     | active-attack pattern, not hygiene                                |
+| slopsquatting     | HIGH     | active-attack pattern, not hygiene (severity-split since VS-I3 follow-up, below) |
 | dependency-outdated | LOW    | fixed version exists, no active exploit                          |
 | dependency-stale  | INFO     | hygiene signal, not security                                      |
 | lookup-error      | MEDIUM   | blocks real assessment, shouldn't be noise                        |
 | coverage-gap      | INFO     | explicitly excluded from the severity scale (see §3)              |
+
+**Amendment (VS-I3 follow-up): slopsquatting is severity-split.** The
+category slug does not change, but its severity is no longer
+unconditionally HIGH:
+
+| slopsquatting shape                                                   | severity |
+|-----------------------------------------------------------------------|----------|
+| `registry_status: not_found` (proven absence)                          | HIGH     |
+| name-based: `name_distance`/`name_collision` positive, sloppy-name pattern | HIGH |
+| metadata-only suspicion, exactly one positive signal                   | MEDIUM   |
+| metadata-only suspicion, two or more independent positive signals      | HIGH     |
+
+Rationale: a HIGH that fires on legitimate, popular, long-lived packages
+is worse than a MEDIUM that a reviewer sees -- it trains users to ignore
+the tool. A MEDIUM is still a scored finding: it is never silently
+dropped, and it still gates at `--gate MEDIUM`. The `signals` list on the
+finding keeps every decision explainable, and the severity is derived
+from that list (`slopsquat._finding_severity`), not from an opaque
+score. See §18 for the signal-level rules.
 
 ## 7. Exit-code contract
 
@@ -386,7 +405,7 @@ downgrade each other.
 | signal            | observation                                                        | positive when |
 |-------------------|--------------------------------------------------------------------|---------------|
 | `package_age`     | first release date and age                                         | first release < 90 days ago (clearly future-dated metadata is also positive; sub-tolerance clock skew reads as age zero) |
-| `release_cadence` | distinct release days, sliding window                              | >= 5 release days within ANY 14-day window (publish burst, even on an old package) |
+| `release_cadence` | distinct release days, sliding window                              | >= 5 release days within ANY 14-day window that reaches the last 90 days (or on a young package); a historical burst is not positive |
 | `downloads`       | count and source, only when the metadata actually carries one      | count < 100 |
 | `maintainers`     | author/maintainer identity count; npm publisher change             | npm `maintainers` list present but empty, or a recent publisher takeover |
 | `provenance`      | npm provenance attestation presence across versions                | attestation present on older versions but gone from latest |
@@ -417,12 +436,22 @@ Locked rules:
   object carries `recent_downloads`/`downloads`; a cached npm document
   that happens to carry `downloads` is supported too. PyPI's JSON has
   none and VSac never invents one.
-- **Severity and gate are unchanged (§6, §7).** Any positive signal
-  emits the `slopsquatting` finding, which stays locked **HIGH**. There
-  is deliberately no threshold at which a lone weak signal becomes
-  "clean": a single positive signal is a finding, and it gates at the
-  default `--gate HIGH` like any other HIGH. Signals do not create new
-  severities.
+- **Cadence is recency-gated.** A 14-day publish burst only counts if it
+  intersects the most recent `RECENT_CADENCE_DAYS` (90) of activity, or
+  the package is young (`package_age` positive). Every long-lived active
+  package eventually has SOME historical burst; a burst from years ago is
+  normal release history, not a takeover. This was a real false positive
+  on `jsonschema` in the suite self-audit, kept as a regression fixture in
+  `tests/test_slopsquat.py`.
+- **Severity is derived from the signals (§6 amendment).** Any positive
+  signal emits the `slopsquatting` finding; it is HIGH when a name-based
+  signal (`name_distance`/`name_collision`) is positive or when two or
+  more independent metadata signals are, and MEDIUM when exactly one
+  metadata signal is. There is no threshold at which a positive signal
+  becomes "clean": every one produces a finding, and a MEDIUM gates at
+  `--gate MEDIUM`. `not_found` and the sloppy-name pattern carry no
+  severity hint and keep the advisory default, HIGH. Signals still do not
+  average into a score and never downgrade each other.
 - **Bounded and type-checked.** All metadata is remote input: dates are
   capped at `MAX_DATE_ENTRIES`, version maps at `MAX_VERSION_SCAN`,
   names at `MAX_NAME_LEN` for the distance search, the popular-name
@@ -438,9 +467,10 @@ Locked rules:
   negative.
 
 - Enforcing sites: `slopsquat.py` (`evaluate_signals`, `_signal`,
-  `_levenshtein_within`, `_maintainer_identities`, `_npm_publisher_change`,
-  `_provenance_signal`, `_name_collision_signal`, `evaluate`), `scan.py`
-  (not-found signal), `schema.py` (`signals` passthrough), `cache.py`
+  `_release_cadence_signal`, `_finding_severity`, `_levenshtein_within`,
+  `_maintainer_identities`, `_npm_publisher_change`, `_provenance_signal`,
+  `_name_collision_signal`, `evaluate`), `scan.py` (not-found signal),
+  `schema.py` (`_severity_for`, `signals` passthrough), `cache.py`
   (`_validate_registry_meta`), `tests/test_slopsquat.py`.
 
 ## 19. Digest-tier snapshot consumer (VS-I4)

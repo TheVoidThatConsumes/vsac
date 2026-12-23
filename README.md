@@ -66,13 +66,15 @@ Findings cover:
   vulnerabilities; the OUTDATED signal is currently PyPI-only)
 - **Slopsquatting** — package names matching patterns commonly seen in
   AI-hallucinated dependencies, plus registry-metadata signals: package
-  age and release cadence, download counts where the registry provides
-  them, maintainer/author identity and change, provenance/trusted-
-  publishing indicators where exposed, edit distance to popular package
-  names, and exact-vs-normalized name collisions. Each contributing
-  signal is listed on the finding (`signals`: name + observation), never
-  collapsed into one opaque score; a name missing from the registry stays
-  the strongest signal
+  age and release cadence (recency-gated), download counts where the
+  registry provides them, maintainer/author identity and change,
+  provenance/trusted-publishing indicators where exposed, edit distance
+  to popular package names, and exact-vs-normalized name collisions.
+  Each contributing signal is listed on the finding (`signals`: name +
+  observation), never collapsed into one opaque score; a name missing
+  from the registry stays the strongest signal. Severity follows the
+  signals: proven absence or a name-based signal is HIGH, a lone weak
+  metadata signal is MEDIUM, two or more metadata signals are HIGH
 - **Threat-feed snapshot matches** (`--digest`) — packages matching a
   signed snapshot entry by ecosystem + normalized name + exact version
   (or artifact digest), reported with the entry's own severity, id,

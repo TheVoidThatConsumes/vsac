@@ -85,6 +85,11 @@ SIGNAL_POSITIVE = "positive"
 SIGNAL_NEGATIVE = "negative"
 SIGNAL_UNKNOWN = "unknown"
 
+# Name-based signals: a positive one is strong on its own (a typo of, or a
+# normalized collision with, a real popular name). Metadata signals are
+# weaker individually -- one is MEDIUM, two or more independent ones HIGH.
+NAME_SIGNALS = frozenset({"name_distance", "name_collision"})
+
 MAX_SIGNAL_OBSERVATION = 240
 MAX_DETAIL_LEN = 600
 MAX_NAME_LEN = 120
@@ -107,6 +112,10 @@ LOW_DOWNLOADS = 100
 # A publish burst: several releases compressed into a short window.
 CADENCE_MIN_RELEASES = 5
 CADENCE_BURST_DAYS = 14
+# A burst only matters if it is recent: a 14-day flurry from years ago is
+# normal release history, not a takeover. Anchored on scan time (the cache
+# is at most MAX_ENTRY_AGE_DAYS old); a young package counts regardless.
+RECENT_CADENCE_DAYS = 90
 # A recent publisher takeover: the latest publisher appeared recently on a
 # package that is itself old.
 RECENT_PUBLISHER_DAYS = 90
@@ -295,18 +304,39 @@ def _release_cadence_signal(dates: list[datetime]) -> dict:
     if len(days) < 2:
         return _signal("release_cadence", SIGNAL_UNKNOWN, "fewer than 2 distinct release dates")
     span = (days[-1] - days[0]).days
+    today = datetime.now(timezone.utc).date()
+    recent_cutoff = today - timedelta(days=RECENT_CADENCE_DAYS)
+    young = (today - days[0]).days < NEW_PACKAGE_DAYS
+
     # Sliding window, not total span: an old, established package can still
     # show a burst (that is exactly the compromise pattern), so count the
-    # most release days that fit in ANY CADENCE_BURST_DAYS window.
+    # most release days that fit in ANY CADENCE_BURST_DAYS window -- but
+    # only a window that reaches into the recent period counts as
+    # suspicious; a historical flurry is just how the package grew.
     start = 0
     best = 1
+    best_recent = 0
     for end in range(len(days)):
         while (days[end] - days[start]).days > CADENCE_BURST_DAYS:
             start += 1
-        best = max(best, end - start + 1)
-    if best >= CADENCE_MIN_RELEASES:
+        count = end - start + 1
+        best = max(best, count)
+        if days[end] >= recent_cutoff:
+            best_recent = max(best_recent, count)
+
+    if best >= CADENCE_MIN_RELEASES and (young or best_recent >= CADENCE_MIN_RELEASES):
+        if best_recent >= CADENCE_MIN_RELEASES:
+            return _signal("release_cadence", SIGNAL_POSITIVE,
+                           f"{best_recent} release days within a {CADENCE_BURST_DAYS}-day window "
+                           f"in the last {RECENT_CADENCE_DAYS} days -- publish burst")
         return _signal("release_cadence", SIGNAL_POSITIVE,
-                       f"{best} release days within a {CADENCE_BURST_DAYS}-day window -- publish burst")
+                       f"{best} release days within a {CADENCE_BURST_DAYS}-day window on a "
+                       f"newly registered package -- publish burst")
+    if best >= CADENCE_MIN_RELEASES:
+        return _signal("release_cadence", SIGNAL_NEGATIVE,
+                       f"largest burst is historical: {best} release days within a "
+                       f"{CADENCE_BURST_DAYS}-day window, none in the last "
+                       f"{RECENT_CADENCE_DAYS} days")
     return _signal("release_cadence", SIGNAL_NEGATIVE,
                    f"at most {best} release days in any {CADENCE_BURST_DAYS}-day window "
                    f"({len(days)} release days over {span} days)")
@@ -736,6 +766,24 @@ def evaluate_signals(name: str, meta: Optional[dict], ecosystem: str = "PyPI") -
     return _signals_from_dates(name, meta, ecosystem, dates)
 
 
+def _finding_severity(signals: list[dict]) -> str:
+    """
+    Severity for the one metadata/signal finding, per the amended policy
+    (DECISIONS.md §6/§18):
+
+      - a positive name-based signal (name_distance/name_collision), or
+        two or more independent positive metadata signals -> "high"
+      - exactly one positive metadata signal -> "medium"
+
+    Never "info": a positive signal is always a real finding. The caller
+    only reaches this with at least one positive.
+    """
+    positive = {s["name"] for s in signals if s["state"] == SIGNAL_POSITIVE}
+    if positive & NAME_SIGNALS or len(positive) >= 2:
+        return "high"
+    return "medium"
+
+
 def evaluate(name: str, meta: Optional[dict], ecosystem: str = "PyPI") -> list[dict]:
     """
     Run the full slopsquatting heuristic against cached registry
@@ -758,15 +806,17 @@ def evaluate(name: str, meta: Optional[dict], ecosystem: str = "PyPI") -> list[d
             })
 
     # One finding for all positive metadata signals: the signals list keeps
-    # each one separate and explainable, but the category (and therefore the
-    # locked HIGH severity) is per finding, not per signal.
+    # each one separate and explainable, but severity is per finding. A lone
+    # weak metadata signal is MEDIUM; name-based signals or two independent
+    # positives are HIGH (see _finding_severity and DECISIONS §18).
     signals = _signals_from_dates(name, meta, ecosystem, dates)
     positives = [s for s in signals if s["state"] == SIGNAL_POSITIVE]
     if positives:
-        detail = "metadata heuristics: " + "; ".join(
+        detail = "slopsquatting signals: " + "; ".join(
             f"{s['name']} -- {s['observation']}" for s in positives)
         findings.append({
             "type": "slopsquatting",
+            "severity": _finding_severity(signals),
             "detail": _clip(detail, MAX_DETAIL_LEN),
             "signals": signals,
         })
