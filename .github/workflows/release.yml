@@ -40,3 +40,4 @@ jobs:
         uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086
         with:
           skip-existing: true   # retries must not fail on files already published
+          attestations: true    # PEP 740 provenance (needs id-token: write above)
